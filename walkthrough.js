@@ -14,6 +14,16 @@ const {
 } = require('./utils/ai-text-service');
 const { Database } = require('./database/db');
 const { checkFFmpeg, ffmpegInstallHint } = require('./utils/ffmpeg');
+const {
+  LOCAL_TEXT_RUNTIMES,
+  LOCAL_IMAGE_BACKENDS,
+  isValidBaseURL,
+  normalizeBaseURL,
+  probeLocalText,
+  probeLocalImage,
+  probeLocalTTS,
+  workflowUsesTokens
+} = require('./utils/local-providers');
 
 // Everything a beginner needs to know about each provider, in one place
 const AI_PROVIDER_GUIDE = {
@@ -105,6 +115,66 @@ const AI_PROVIDER_GUIDE = {
       credentials.aiProvider = { provider: 'glm', apiKey, model };
     },
     validationCreds: (apiKey, model) => ({ aiProvider: { provider: 'glm', apiKey, model } })
+  },
+  ollama: {
+    kind: 'local',
+    label: 'Ollama (local) — free and private, runs on your own machine',
+    setupUrl: LOCAL_TEXT_RUNTIMES.ollama.setupUrl,
+    defaultBaseURL: LOCAL_TEXT_RUNTIMES.ollama.defaultBaseURL,
+    instructions: [
+      'Install Ollama from ollama.com',
+      'Pull a model, e.g. ollama pull llama3.3',
+      'Leave it running — there is no API key and no bill'
+    ],
+    models: [],
+    defaultModel: null,
+    covers: 'scripts only (add a local image backend, or a cloud key, for images/voice)',
+    save(credentials, apiKey, model, baseURL) {
+      credentials.aiProvider = { provider: 'ollama', baseURL, apiKey: apiKey || '', model };
+    },
+    validationCreds: (apiKey, model, baseURL) => ({
+      aiProvider: { provider: 'ollama', apiKey, model, baseURL }
+    })
+  },
+  lmstudio: {
+    kind: 'local',
+    label: 'LM Studio (local) — desktop app with a model browser',
+    setupUrl: LOCAL_TEXT_RUNTIMES.lmstudio.setupUrl,
+    defaultBaseURL: LOCAL_TEXT_RUNTIMES.lmstudio.defaultBaseURL,
+    instructions: [
+      'Install LM Studio from lmstudio.ai',
+      'Download a model from its built-in browser',
+      'Open the Developer/Server tab and click Start Server'
+    ],
+    models: [],
+    defaultModel: null,
+    covers: 'scripts only (add a local image backend, or a cloud key, for images/voice)',
+    save(credentials, apiKey, model, baseURL) {
+      credentials.aiProvider = { provider: 'lmstudio', baseURL, apiKey: apiKey || '', model };
+    },
+    validationCreds: (apiKey, model, baseURL) => ({
+      aiProvider: { provider: 'lmstudio', apiKey, model, baseURL }
+    })
+  },
+  custom: {
+    kind: 'local',
+    label: 'Other local server (llama.cpp, vLLM, LocalAI, TGI)',
+    setupUrl: LOCAL_TEXT_RUNTIMES.custom.setupUrl,
+    defaultBaseURL: LOCAL_TEXT_RUNTIMES.custom.defaultBaseURL,
+    instructions: [
+      'Start your server with its OpenAI-compatible API enabled',
+      'Note the base URL it prints — it usually ends in /v1',
+      'Have a bearer token ready only if your server requires one'
+    ],
+    models: [],
+    defaultModel: null,
+    covers: 'scripts only (add a local image backend, or a cloud key, for images/voice)',
+    save(credentials, apiKey, model, baseURL) {
+      credentials.aiProvider = { provider: 'custom', baseURL, apiKey: apiKey || '', model };
+    },
+    validationCreds: (apiKey, model, baseURL) => ({
+      aiProvider: { provider: 'custom', apiKey, model, baseURL }
+    })
   }
 };
 
@@ -212,11 +282,15 @@ class SetupWalkthrough {
         message: 'An AI provider is already configured. Set up a different one?',
         default: false
       }]);
-      if (!redo) return;
+      if (!redo) {
+        await this.stepLocalMedia();
+        return;
+      }
     } else {
-      console.log(chalk.white('The agent needs one AI service. If you don\'t want to spend money,'));
+      console.log(chalk.white('The agent needs one AI service for writing scripts.'));
       console.log(chalk.white('Google Gemini offers free tiers for supported text and TTS usage.'));
-      console.log(chalk.white('AI image generation requires paid access; gradient visuals are the fallback.'));
+      console.log(chalk.white('Or run a model on your own machine with Ollama or LM Studio — free,'));
+      console.log(chalk.white('private, and no API key at all.'));
     }
 
     const { providerId } = await inquirer.prompt([{
@@ -228,6 +302,16 @@ class SetupWalkthrough {
 
     const guide = AI_PROVIDER_GUIDE[providerId];
 
+    if (guide.kind === 'local') {
+      await this.promptLocalTextProvider(guide);
+    } else {
+      await this.promptCloudTextProvider(guide);
+    }
+
+    await this.stepLocalMedia();
+  }
+
+  async promptCloudTextProvider(guide) {
     console.log(chalk.cyan(`\nHow to get your key (${guide.keyHint}):`));
     guide.instructions.forEach((line, i) => console.log(chalk.white(`  ${i + 1}. ${line}`)));
     console.log(chalk.white(`  → ${chalk.blue(guide.keyUrl)} (opening in your browser)`));
@@ -239,7 +323,7 @@ class SetupWalkthrough {
         type: 'password',
         name: 'apiKey',
         mask: '*',
-        message: `Paste your ${providerId} API key (or leave empty to skip this step):`
+        message: 'Paste your API key (or leave empty to skip this step):'
       }]);
 
       if (!apiKey.trim()) {
@@ -278,9 +362,221 @@ class SetupWalkthrough {
     }
   }
 
-  async validateAIKey(guide, apiKey, model) {
-    // Temporarily clear provider env keys so the test hits exactly the pasted key
-    const envKeys = [...Object.values(PROVIDERS).map(p => p.envKey), 'GEMINI_API_KEY'];
+  async promptLocalTextProvider(guide) {
+    console.log(chalk.cyan('\nHow to set this up:'));
+    guide.instructions.forEach((line, i) => console.log(chalk.white(`  ${i + 1}. ${line}`)));
+    console.log(chalk.white(`  → ${chalk.blue(guide.setupUrl)}`));
+    console.log(chalk.gray(`  This covers: ${guide.covers}`));
+    console.log(chalk.gray('  Nothing leaves your machine, and there is no per-request cost.'));
+
+    while (true) {
+      const { baseURL } = await inquirer.prompt([{
+        type: 'input',
+        name: 'baseURL',
+        message: 'Base URL of your local server (leave empty to skip this step):',
+        default: guide.defaultBaseURL || undefined
+      }]);
+
+      if (!baseURL || !baseURL.trim()) {
+        console.log(chalk.yellow('  Skipped — configure later with: npm run walkthrough'));
+        return;
+      }
+
+      if (!isValidBaseURL(baseURL)) {
+        console.log(chalk.red('  ✗ That is not a valid http:// or https:// URL.'));
+        continue;
+      }
+
+      const { apiKey } = await inquirer.prompt([{
+        type: 'password',
+        name: 'apiKey',
+        mask: '*',
+        message: 'Bearer token (press Enter if your server does not need one):'
+      }]);
+
+      console.log(chalk.gray('  Asking the server which models it has...'));
+      const probe = await probeLocalText(baseURL, apiKey.trim());
+
+      if (!probe.ok) {
+        console.log(chalk.red(`  ✗ ${probe.error}`));
+        const { retry } = await inquirer.prompt([{
+          type: 'confirm', name: 'retry', message: 'Try a different address?', default: true
+        }]);
+        if (!retry) {
+          console.log(chalk.yellow('  Skipped — configure later with: npm run walkthrough'));
+          return;
+        }
+        continue;
+      }
+
+      let model;
+      if (probe.models.length) {
+        console.log(chalk.green(`  ✓ Found ${probe.models.length} model(s)`));
+        ({ model } = await inquirer.prompt([{
+          type: 'list', name: 'model', message: 'Model to use:', choices: probe.models
+        }]));
+      } else {
+        console.log(chalk.yellow('  The server answered but lists no models.'));
+        ({ model } = await inquirer.prompt([{
+          type: 'input', name: 'model', message: 'Model name to request:'
+        }]));
+      }
+
+      console.log(chalk.gray('  Testing it with a tiny request...'));
+      const ok = await this.validateAIKey(guide, apiKey.trim(), model, normalizeBaseURL(baseURL));
+
+      if (ok) {
+        guide.save(this.cm.credentials, apiKey.trim(), model, normalizeBaseURL(baseURL));
+        await this.cm.saveCredentials();
+        console.log(chalk.green('  ✓ Your local model works! Saved.'));
+        return;
+      }
+
+      const { retry } = await inquirer.prompt([{
+        type: 'confirm',
+        name: 'retry',
+        message: 'That did not work. Try again with different settings?',
+        default: true
+      }]);
+      if (!retry) {
+        console.log(chalk.yellow('  Skipped — configure later with: npm run walkthrough'));
+        return;
+      }
+    }
+  }
+
+  // Offered to everyone: local images/narration combine freely with a cloud
+  // text provider, and vice versa.
+  async stepLocalMedia() {
+    const { wanted } = await inquirer.prompt([{
+      type: 'confirm',
+      name: 'wanted',
+      message: 'Do you also run a local image or voice server (Stable Diffusion, ComfyUI, Piper)?',
+      default: false
+    }]);
+    if (!wanted) return;
+
+    const { backendId } = await inquirer.prompt([{
+      type: 'list',
+      name: 'backendId',
+      message: 'Which image backend?',
+      choices: [
+        ...Object.entries(LOCAL_IMAGE_BACKENDS).map(([value, backend]) => ({ name: backend.label, value })),
+        { name: 'Skip images', value: null }
+      ]
+    }]);
+
+    if (backendId) {
+      const backend = LOCAL_IMAGE_BACKENDS[backendId];
+      console.log(chalk.gray(`  ${backend.docs}`));
+      const { baseURL } = await inquirer.prompt([{
+        type: 'input',
+        name: 'baseURL',
+        message: 'Image server base URL:',
+        default: backend.defaultBaseURL
+      }]);
+
+      if (isValidBaseURL(baseURL)) {
+        const probe = await probeLocalImage(backendId, baseURL);
+        if (!probe.ok) {
+          console.log(chalk.red(`  ✗ ${probe.error}`));
+        } else {
+          let model = null;
+          if (probe.models.length) {
+            ({ model } = await inquirer.prompt([{
+              type: 'list', name: 'model', message: 'Checkpoint to use:', choices: probe.models
+            }]));
+          } else if (backendId === 'comfyui') {
+            // ComfyUI cannot run its graph without one
+            ({ model } = await inquirer.prompt([{
+              type: 'input', name: 'model', message: 'Checkpoint filename:'
+            }]));
+          }
+
+          // A custom ComfyUI graph is only driven by the agent if it carries the
+          // substitution tokens — warn now rather than silently rendering the
+          // workflow's own baked-in prompt on every video.
+          let workflowPath = null;
+          if (backendId === 'comfyui') {
+            const answer = await inquirer.prompt([{
+              type: 'input',
+              name: 'workflowPath',
+              message: 'Custom ComfyUI workflow file (press Enter to use the bundled one):'
+            }]);
+            if (answer.workflowPath && answer.workflowPath.trim()) {
+              workflowPath = answer.workflowPath.trim();
+              try {
+                const custom = JSON.parse(await fs.readFile(workflowPath, 'utf8'));
+                if (!workflowUsesTokens(custom)) {
+                  console.log(chalk.yellow('  ⚠️  That workflow contains none of the substitution tokens'));
+                  console.log(chalk.yellow('     (__PROMPT__, __NEGATIVE__, __WIDTH__, __HEIGHT__, __SEED__, __CKPT__),'));
+                  console.log(chalk.yellow('     so every image will use the prompt baked into the file.'));
+                }
+              } catch (error) {
+                console.log(chalk.red(`  ✗ Could not read that workflow: ${error.message}`));
+                workflowPath = null;
+              }
+            }
+          }
+
+          this.cm.credentials.localMedia = this.cm.credentials.localMedia || {};
+          this.cm.credentials.localMedia.image = {
+            backend: backendId,
+            baseURL: normalizeBaseURL(baseURL),
+            model,
+            workflowPath
+          };
+          await this.cm.saveCredentials();
+          console.log(chalk.green('  ✓ Local image backend saved.'));
+        }
+      } else {
+        console.log(chalk.red('  ✗ That is not a valid http:// or https:// URL.'));
+      }
+    }
+
+    const { wantsTTS } = await inquirer.prompt([{
+      type: 'confirm',
+      name: 'wantsTTS',
+      message: 'Do you have a local voice server with an OpenAI-compatible /audio/speech endpoint?',
+      default: false
+    }]);
+    if (!wantsTTS) return;
+
+    const { baseURL } = await inquirer.prompt([{
+      type: 'input',
+      name: 'baseURL',
+      message: 'Voice server base URL:',
+      default: 'http://127.0.0.1:8000/v1'
+    }]);
+
+    if (!isValidBaseURL(baseURL)) {
+      console.log(chalk.red('  ✗ That is not a valid http:// or https:// URL.'));
+      return;
+    }
+
+    const probe = await probeLocalTTS(baseURL);
+    if (!probe.ok) {
+      console.log(chalk.red(`  ✗ ${probe.error}`));
+      return;
+    }
+
+    const { model, voice } = await inquirer.prompt([
+      { type: 'input', name: 'model', message: 'Voice model:', default: probe.models[0] || 'tts-1' },
+      { type: 'input', name: 'voice', message: 'Voice name:', default: 'alloy' }
+    ]);
+
+    this.cm.credentials.localMedia = this.cm.credentials.localMedia || {};
+    this.cm.credentials.localMedia.tts = { baseURL: normalizeBaseURL(baseURL), model, voice };
+    await this.cm.saveCredentials();
+    console.log(chalk.green('  ✓ Local voice server saved.'));
+  }
+
+  async validateAIKey(guide, apiKey, model, baseURL) {
+    // Temporarily clear provider env keys so the test hits exactly what was entered
+    const envKeys = [
+      ...Object.values(PROVIDERS).map(p => p.envKey),
+      'LOCAL_AI_MODEL', 'LOCAL_AI_API_KEY', 'GEMINI_API_KEY'
+    ];
     const savedEnv = {};
     for (const key of envKeys) {
       savedEnv[key] = process.env[key];
@@ -288,7 +584,7 @@ class SetupWalkthrough {
     }
 
     try {
-      const service = new AITextService(guide.validationCreds(apiKey, model));
+      const service = new AITextService(guide.validationCreds(apiKey, model, baseURL));
       const reply = await service.generateText('Reply with the single word OK.', { maxTokens: 20, temperature: 0 });
       return typeof reply === 'string' && reply.length > 0;
     } catch (error) {

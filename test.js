@@ -1089,24 +1089,46 @@ class SystemTest {
       throw new Error('SetupWalkthrough.run is not implemented');
     }
 
-    // Every guided provider must be complete and coherent
+    // Every guided provider must be complete and coherent. Local runtimes are
+    // configured by URL and discover their models by probing, so they carry
+    // setupUrl/defaultBaseURL where cloud entries carry keyUrl/models.
     for (const [id, guide] of Object.entries(AI_PROVIDER_GUIDE)) {
-      for (const field of ['label', 'keyUrl', 'instructions', 'models', 'defaultModel', 'save', 'validationCreds']) {
+      const isLocal = guide.kind === 'local';
+      const requiredFields = isLocal
+        ? ['label', 'setupUrl', 'instructions', 'save', 'validationCreds']
+        : ['label', 'keyUrl', 'instructions', 'models', 'defaultModel', 'save', 'validationCreds'];
+
+      for (const field of requiredFields) {
         if (!guide[field]) {
           throw new Error(`Provider guide "${id}" is missing "${field}"`);
         }
       }
-      if (!guide.models.includes(guide.defaultModel)) {
+
+      if (isLocal) {
+        if (JSON.stringify(guide.models) !== '[]') {
+          throw new Error(`Local provider guide "${id}" must discover models by probing, not list them`);
+        }
+        if (guide.defaultModel !== null) {
+          throw new Error(`Local provider guide "${id}" must not presume a default model`);
+        }
+      } else if (!guide.models.includes(guide.defaultModel)) {
         throw new Error(`Provider guide "${id}" default model is not in its model list`);
       }
 
       // save() must produce credentials that pass validation
       const credentials = {};
-      guide.save(credentials, 'test-key', guide.defaultModel);
+      if (isLocal) {
+        guide.save(credentials, '', 'test-model', guide.defaultBaseURL || 'http://localhost:9999/v1');
+      } else {
+        guide.save(credentials, 'test-key', guide.defaultModel);
+      }
       const manager = new CredentialManager();
       manager.credentials = { youtube: { client_id: 'x' }, ...credentials };
 
-      const envKeys = [...Object.values(PROVIDERS).map(p => p.envKey), 'GEMINI_API_KEY'];
+      const envKeys = [
+        ...Object.values(PROVIDERS).map(p => p.envKey),
+        'LOCAL_AI_MODEL', 'LOCAL_AI_API_KEY', 'GEMINI_API_KEY'
+      ];
       const savedEnv = {};
       for (const key of envKeys) {
         savedEnv[key] = process.env[key];
@@ -1127,6 +1149,19 @@ class SystemTest {
       }
     }
 
+    // Every runtime preset must be reachable from the wizard
+    for (const id of ['ollama', 'lmstudio', 'custom']) {
+      if (AI_PROVIDER_GUIDE[id]?.kind !== 'local') {
+        throw new Error(`The walkthrough must offer local runtime "${id}"`);
+      }
+    }
+    if (typeof walkthrough.promptLocalTextProvider !== 'function') {
+      throw new Error('SetupWalkthrough.promptLocalTextProvider is not implemented');
+    }
+    if (typeof walkthrough.stepLocalMedia !== 'function') {
+      throw new Error('SetupWalkthrough.stepLocalMedia is not implemented');
+    }
+
     if (
       JSON.stringify(AI_PROVIDER_GUIDE.gemini.models) !== JSON.stringify(GEMINI_MODELS) ||
       AI_PROVIDER_GUIDE.gemini.defaultModel !== GEMINI_DEFAULT_MODEL
@@ -1135,9 +1170,6 @@ class SystemTest {
     }
 
     for (const id of Object.keys(PROVIDERS)) {
-      // Local runtimes discover their models by probing, and their wizard guide
-      // entries arrive with the walkthrough work; that task asserts they exist.
-      if (PROVIDERS[id].local) continue;
       if (JSON.stringify(AI_PROVIDER_GUIDE[id].models) !== JSON.stringify(PROVIDERS[id].models)) {
         throw new Error(`Walkthrough provider "${id}" models drifted from the runtime catalog`);
       }
