@@ -6,9 +6,10 @@ const { pathToFileURL } = require('url');
 const axios = require('axios');
 const { Logger } = require('./logger');
 const { runFFmpeg, checkFFmpeg, ffmpegInstallHint } = require('./ffmpeg');
+const { resolveLocalImageConfig, generateLocalImage } = require('./local-providers');
 
 class AIVideoGenerator {
-  constructor(credentials) {
+  constructor(credentials, options = {}) {
     this.logger = new Logger('AIVideoGenerator');
     
     // Initialize AI services with graceful fallback
@@ -41,6 +42,16 @@ class AIVideoGenerator {
       }
     }
     
+    // Injectable so the local adapters are testable without a running server
+    this.http = options.http || axios;
+
+    // Locally hosted image backend (SD WebUI, ComfyUI, or an OpenAI-compatible
+    // images endpoint). Explicitly configured, so it takes priority over cloud.
+    this.localImage = resolveLocalImageConfig(credentials);
+    if (this.localImage) {
+      this.logger.info(`Local image backend initialized (${this.localImage.backend} at ${this.localImage.baseURL})`);
+    }
+
     // ElevenLabs configuration
     this.elevenLabsApiKey = credentials.elevenLabs?.apiKey || process.env.ELEVENLABS_API_KEY;
     this.elevenLabsVoiceId = credentials.elevenLabs?.voiceId || process.env.ELEVENLABS_VOICE_ID;
@@ -166,7 +177,7 @@ class AIVideoGenerator {
     this.logger.info(`Generating ${count} visual assets with style: ${style}`);
 
     try {
-      if (!this.openai && !this.gemini) {
+      if (!this.openai && !this.gemini && !this.localImage) {
         return await this.simulateVisualAssets(prompt, style, count);
       }
 
@@ -189,6 +200,16 @@ class AIVideoGenerator {
 
   async generateImage(prompt, imagePath) {
     await fs.mkdir(path.dirname(imagePath), { recursive: true });
+
+    if (this.localImage) {
+      try {
+        return await generateLocalImage(this.localImage, prompt, imagePath, this.http);
+      } catch (error) {
+        // Preserve the real cause when local is the only option
+        if (!this.openai && !this.gemini) throw error;
+        this.logger.warn(`Local image generation failed (${error.message}); falling back to a cloud provider`);
+      }
+    }
 
     if (this.openai) {
       return await this.generateOpenAIImage(prompt, imagePath);

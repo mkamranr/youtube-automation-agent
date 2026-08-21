@@ -1,4 +1,6 @@
 const axios = require('axios');
+const fs = require('fs').promises;
+const path = require('path');
 
 // Locally hosted text runtimes. All three speak the OpenAI chat-completions API,
 // so they differ only in where they listen and how the user installs them.
@@ -49,6 +51,12 @@ const LOCAL_IMAGE_BACKENDS = {
 // whatever is sent, so a sentinel keeps both happy.
 const DEFAULT_LOCAL_TEXT_API_KEY = 'local';
 const PROBE_TIMEOUT_MS = 10000;
+const DEFAULT_IMAGE_WIDTH = 1344;   // SDXL-native 16:9
+const DEFAULT_IMAGE_HEIGHT = 768;
+const DEFAULT_IMAGE_STEPS = 30;
+const DEFAULT_IMAGE_CFG_SCALE = 7;
+const DEFAULT_SD_SAMPLER = 'DPM++ 2M';
+const DEFAULT_JOB_TIMEOUT_MS = 300000;
 
 function normalizeBaseURL(baseURL) {
   if (typeof baseURL !== 'string') return null;
@@ -149,6 +157,123 @@ async function probeLocalImage(backend, baseURL, http = axios) {
   }
 }
 
+function toPositiveInt(value, fallback) {
+  const parsed = parseInt(value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function toPositiveNumber(value, fallback) {
+  const parsed = parseFloat(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function parseSize(value) {
+  if (typeof value !== 'string' || !/^\s*\d+\s*x\s*\d+\s*$/i.test(value)) return [null, null];
+  return value.trim().toLowerCase().split('x').map(part => parseInt(part.trim(), 10));
+}
+
+function resolveLocalImageConfig(credentials = {}) {
+  const configured = (credentials.localMedia && credentials.localMedia.image) || {};
+  const backend = configured.backend || process.env.LOCAL_IMAGE_BACKEND || null;
+  const baseURL = normalizeBaseURL(configured.baseURL || process.env.LOCAL_IMAGE_BASE_URL);
+
+  if (!backend || !baseURL || !LOCAL_IMAGE_BACKENDS[backend]) return null;
+
+  const [envWidth, envHeight] = parseSize(process.env.LOCAL_IMAGE_SIZE);
+
+  return {
+    backend,
+    baseURL,
+    model: configured.model || process.env.LOCAL_IMAGE_MODEL || null,
+    width: toPositiveInt(configured.width ?? envWidth, DEFAULT_IMAGE_WIDTH),
+    height: toPositiveInt(configured.height ?? envHeight, DEFAULT_IMAGE_HEIGHT),
+    steps: toPositiveInt(configured.steps ?? process.env.LOCAL_IMAGE_STEPS, DEFAULT_IMAGE_STEPS),
+    cfgScale: toPositiveNumber(configured.cfgScale ?? process.env.LOCAL_IMAGE_CFG_SCALE, DEFAULT_IMAGE_CFG_SCALE),
+    negativePrompt: configured.negativePrompt ?? process.env.LOCAL_IMAGE_NEGATIVE_PROMPT ?? '',
+    sampler: configured.sampler || DEFAULT_SD_SAMPLER,
+    workflowPath: configured.workflowPath || process.env.COMFYUI_WORKFLOW_PATH || null,
+    timeoutMs: toPositiveInt(process.env.LOCAL_IMAGE_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
+  };
+}
+
+async function writeBase64Image(encoded, outputPath) {
+  // Some SD WebUI forks return a full data URI rather than bare base64
+  const bare = String(encoded).replace(/^data:image\/[a-z+]+;base64,/i, '');
+  const buffer = Buffer.from(bare, 'base64');
+  if (!buffer.length) throw new Error('The local image backend returned no image data');
+  await fs.mkdir(path.dirname(outputPath), { recursive: true });
+  await fs.writeFile(outputPath, buffer);
+}
+
+async function downloadToFile(url, outputPath, http) {
+  const response = await http.get(url, { responseType: 'arraybuffer', timeout: 60000 });
+  const buffer = Buffer.from(response.data);
+  if (!buffer.length) throw new Error('The local image backend returned an empty download');
+  await fs.mkdir(path.dirname(outputPath), { recursive: true });
+  await fs.writeFile(outputPath, buffer);
+}
+
+async function generateSDWebUIImage(config, prompt, outputPath, http) {
+  const payload = {
+    prompt,
+    negative_prompt: config.negativePrompt || '',
+    width: config.width,
+    height: config.height,
+    steps: config.steps,
+    cfg_scale: config.cfgScale,
+    sampler_name: config.sampler,
+    batch_size: 1,
+    n_iter: 1
+  };
+  if (config.model) {
+    payload.override_settings = { sd_model_checkpoint: config.model };
+  }
+
+  const response = await http.post(`${config.baseURL}/sdapi/v1/txt2img`, payload, { timeout: config.timeoutMs });
+  const encoded = response.data && response.data.images && response.data.images[0];
+  if (!encoded) throw new Error('Stable Diffusion WebUI returned no image data');
+
+  await writeBase64Image(encoded, outputPath);
+  return outputPath;
+}
+
+async function generateOpenAICompatImage(config, prompt, outputPath, http) {
+  const payload = {
+    prompt,
+    n: 1,
+    size: `${config.width}x${config.height}`,
+    response_format: 'b64_json'
+  };
+  if (config.model) payload.model = config.model;
+
+  const response = await http.post(`${config.baseURL}/images/generations`, payload, { timeout: config.timeoutMs });
+  const item = response.data && response.data.data && response.data.data[0];
+  if (!item) throw new Error('The local images endpoint returned no image data');
+
+  if (item.b64_json) {
+    await writeBase64Image(item.b64_json, outputPath);
+    return outputPath;
+  }
+  if (item.url) {
+    await downloadToFile(item.url, outputPath, http);
+    return outputPath;
+  }
+  throw new Error('The local images endpoint returned neither b64_json nor a url');
+}
+
+async function generateLocalImage(config, prompt, outputPath, http = axios) {
+  if (!config || !config.baseURL) throw new Error('No local image backend is configured');
+
+  switch (config.backend) {
+    case 'sdwebui':
+      return generateSDWebUIImage(config, prompt, outputPath, http);
+    case 'openai-compat':
+      return generateOpenAICompatImage(config, prompt, outputPath, http);
+    default:
+      throw new Error(`Unknown local image backend "${config.backend}"`);
+  }
+}
+
 module.exports = {
   LOCAL_TEXT_RUNTIMES,
   LOCAL_IMAGE_BACKENDS,
@@ -158,5 +283,8 @@ module.exports = {
   describeProbeError,
   probeLocalText,
   probeLocalImage,
-  probeLocalTTS
+  probeLocalTTS,
+  resolveLocalImageConfig,
+  generateLocalImage,
+  writeBase64Image
 };

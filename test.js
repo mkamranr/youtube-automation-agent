@@ -35,6 +35,7 @@ class SystemTest {
       { name: 'Gemini Media Provider Selection', test: () => this.testGeminiMediaProvider() },
       { name: 'Local Provider Registry', test: () => this.testLocalProviderRegistry() },
       { name: 'Local Text Provider', test: () => this.testLocalTextProvider() },
+      { name: 'Local Image Backends', test: () => this.testLocalImageBackends() },
       { name: 'Slideshow Renderer', test: () => this.testSlideshowRenderer() },
       { name: 'Evergreen Template Topics', test: () => this.testEvergreenTopics() },
       { name: 'Walkthrough Module', test: () => this.testWalkthroughModule() },
@@ -972,7 +973,10 @@ class SystemTest {
   async testGeminiMediaProvider() {
     const { AIVideoGenerator } = require('./utils/ai-video-generator');
 
-    const envKeys = ['OPENAI_API_KEY', 'GEMINI_API_KEY', 'REPLICATE_API_KEY', 'ELEVENLABS_API_KEY'];
+    const envKeys = [
+      'OPENAI_API_KEY', 'GEMINI_API_KEY', 'REPLICATE_API_KEY', 'ELEVENLABS_API_KEY',
+      'LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_TTS_BASE_URL'
+    ];
     const savedEnv = {};
     for (const key of envKeys) {
       savedEnv[key] = process.env[key];
@@ -1379,6 +1383,204 @@ class SystemTest {
     }
 
     this.logger.info('Local text provider test completed successfully');
+  }
+
+  async testLocalImageBackends() {
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { resolveLocalImageConfig, generateLocalImage, probeLocalImage } = require('./utils/local-providers');
+    const { AIVideoGenerator } = require('./utils/ai-video-generator');
+
+    const envKeys = [
+      'LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_IMAGE_MODEL', 'LOCAL_IMAGE_SIZE',
+      'LOCAL_IMAGE_STEPS', 'LOCAL_IMAGE_CFG_SCALE', 'LOCAL_IMAGE_NEGATIVE_PROMPT',
+      'LOCAL_TTS_BASE_URL', 'OPENAI_API_KEY', 'GEMINI_API_KEY'
+    ];
+    const savedEnv = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-local-image-'));
+
+    try {
+      // Nothing configured -> no local backend
+      if (resolveLocalImageConfig({}) !== null) {
+        throw new Error('resolveLocalImageConfig must return null when nothing is configured');
+      }
+
+      // Credentials win, defaults fill the gaps
+      const fromCreds = resolveLocalImageConfig({
+        localMedia: { image: { backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860/', model: 'sdxl.safetensors' } }
+      });
+      if (fromCreds.baseURL !== 'http://127.0.0.1:7860') throw new Error('Image base URL was not normalized');
+      if (fromCreds.width !== 1344 || fromCreds.height !== 768) {
+        throw new Error(`Default local image size must be 1344x768, got ${fromCreds.width}x${fromCreds.height}`);
+      }
+      if (fromCreds.steps !== 30) throw new Error('Default step count must be 30');
+
+      // Environment fallback, including WIDTHxHEIGHT parsing
+      process.env.LOCAL_IMAGE_BACKEND = 'comfyui';
+      process.env.LOCAL_IMAGE_BASE_URL = 'http://127.0.0.1:8188';
+      process.env.LOCAL_IMAGE_SIZE = '1024x1024';
+      const fromEnv = resolveLocalImageConfig({});
+      if (fromEnv.backend !== 'comfyui') throw new Error('LOCAL_IMAGE_BACKEND was not applied');
+      if (fromEnv.width !== 1024 || fromEnv.height !== 1024) throw new Error('LOCAL_IMAGE_SIZE was not parsed');
+      for (const key of ['LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_IMAGE_SIZE']) {
+        delete process.env[key];
+      }
+
+      // An unknown backend name must not produce a half-configured object
+      if (resolveLocalImageConfig({ localMedia: { image: { backend: 'nope', baseURL: 'http://x:1' } } }) !== null) {
+        throw new Error('An unknown backend must resolve to null');
+      }
+
+      // The openai-compat probe branch (the foundation task covered sdwebui and comfyui only)
+      const compatProbeHttp = { get: async () => ({ data: { data: [{ id: 'sd-turbo' }] } }) };
+      const compatProbe = await probeLocalImage('openai-compat', 'http://127.0.0.1:8080/v1', compatProbeHttp);
+      if (!compatProbe.ok || compatProbe.models[0] !== 'sd-turbo') {
+        throw new Error('probeLocalImage did not parse the openai-compat model list');
+      }
+
+      // SD WebUI adapter: payload shape and base64 handling
+      const png = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+        'base64'
+      );
+      const posted = [];
+      const sdHttp = {
+        post: async (url, payload, config) => {
+          posted.push({ url, payload, config });
+          return { data: { images: [`data:image/png;base64,${png.toString('base64')}`] } };
+        }
+      };
+      const sdConfig = resolveLocalImageConfig({
+        localMedia: {
+          image: {
+            backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860',
+            model: 'sdxl.safetensors', negativePrompt: 'blurry', steps: 25, cfgScale: 6
+          }
+        }
+      });
+      const sdOut = path.join(tempDir, 'sd.png');
+      await generateLocalImage(sdConfig, 'a red circle', sdOut, sdHttp);
+      if (posted[0].url !== 'http://127.0.0.1:7860/sdapi/v1/txt2img') {
+        throw new Error(`SD WebUI adapter posted to the wrong path: ${posted[0].url}`);
+      }
+      if (posted[0].payload.negative_prompt !== 'blurry') throw new Error('negative_prompt was not sent');
+      if (posted[0].payload.steps !== 25 || posted[0].payload.cfg_scale !== 6) {
+        throw new Error('Sampler settings were not sent');
+      }
+      if (posted[0].payload.override_settings.sd_model_checkpoint !== 'sdxl.safetensors') {
+        throw new Error('The checkpoint override was not sent');
+      }
+      const sdBytes = await fs.readFile(sdOut);
+      if (!sdBytes.equals(png)) throw new Error('A data-URI-prefixed base64 image was not decoded correctly');
+
+      // Bare base64 (no data URI prefix) must work identically
+      const bareHttp = { post: async () => ({ data: { images: [png.toString('base64')] } }) };
+      const bareOut = path.join(tempDir, 'bare.png');
+      await generateLocalImage(sdConfig, 'x', bareOut, bareHttp);
+      if (!(await fs.readFile(bareOut)).equals(png)) throw new Error('Bare base64 was not decoded correctly');
+
+      // An empty response must be a clear error, not a zero-byte file
+      const emptyHttp = { post: async () => ({ data: { images: [] } }) };
+      let sdRejected = false;
+      try {
+        await generateLocalImage(sdConfig, 'x', path.join(tempDir, 'empty.png'), emptyHttp);
+      } catch (error) {
+        sdRejected = /no image data/i.test(error.message);
+      }
+      if (!sdRejected) throw new Error('An empty SD WebUI response must raise a descriptive error');
+
+      // OpenAI-compatible adapter: both b64_json and url responses
+      const compatConfig = resolveLocalImageConfig({
+        localMedia: { image: { backend: 'openai-compat', baseURL: 'http://127.0.0.1:8080/v1', model: 'sd' } }
+      });
+      const compatCalls = [];
+      const b64Http = {
+        post: async (url, payload) => {
+          compatCalls.push({ url, payload });
+          return { data: { data: [{ b64_json: png.toString('base64') }] } };
+        }
+      };
+      const compatOut = path.join(tempDir, 'compat.png');
+      await generateLocalImage(compatConfig, 'x', compatOut, b64Http);
+      if (compatCalls[0].url !== 'http://127.0.0.1:8080/v1/images/generations') {
+        throw new Error(`OpenAI-compatible adapter posted to the wrong path: ${compatCalls[0].url}`);
+      }
+      if (compatCalls[0].payload.size !== '1344x768') throw new Error('Image size was not sent');
+      if (!(await fs.readFile(compatOut)).equals(png)) throw new Error('b64_json was not written');
+
+      const urlHttp = {
+        post: async () => ({ data: { data: [{ url: 'http://127.0.0.1:8080/img/1.png' }] } }),
+        get: async (url, config) => {
+          if (config.responseType !== 'arraybuffer') throw new Error('Image download must request arraybuffer');
+          return { data: png };
+        }
+      };
+      const urlOut = path.join(tempDir, 'url.png');
+      await generateLocalImage(compatConfig, 'x', urlOut, urlHttp);
+      if (!(await fs.readFile(urlOut)).equals(png)) throw new Error('A url response was not downloaded');
+
+      // AIVideoGenerator wiring: local backend is preferred and reachable
+      const generator = new AIVideoGenerator(
+        { localMedia: { image: { backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860', model: 'sdxl' } } },
+        { http: sdHttp }
+      );
+      if (!generator.localImage) throw new Error('AIVideoGenerator did not pick up the local image backend');
+      const wiredOut = path.join(tempDir, 'wired.png');
+      await generator.generateImage('a red circle', wiredOut);
+      if (!(await fs.readFile(wiredOut)).equals(png)) throw new Error('generateImage did not use the local backend');
+
+      // A local-only setup must not fall through to simulated gradients
+      const assets = await generator.generateVisualAssets('a red circle', 'modern', 1);
+      if (!assets.length || !assets[0].endsWith('.png')) {
+        throw new Error('generateVisualAssets must produce real images from a local-only setup');
+      }
+
+      // Local failure falls through to a cloud provider when one exists...
+      const failingHttp = { post: async () => { throw new Error('backend down'); } };
+      const withCloud = new AIVideoGenerator(
+        {
+          openai: { apiKey: 'sk-test' },
+          localMedia: { image: { backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860', model: 'sdxl' } }
+        },
+        { http: failingHttp }
+      );
+      let reachedOpenAI = false;
+      withCloud.generateOpenAIImage = async (_prompt, imagePath) => {
+        reachedOpenAI = true;
+        await fs.writeFile(imagePath, png);
+        return imagePath;
+      };
+      await withCloud.generateImage('x', path.join(tempDir, 'fallback.png'));
+      if (!reachedOpenAI) throw new Error('A failing local backend must fall through to a cloud provider');
+
+      // ...and surfaces the real error when there is nothing to fall back to
+      const localOnly = new AIVideoGenerator(
+        { localMedia: { image: { backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860', model: 'sdxl' } } },
+        { http: failingHttp }
+      );
+      let surfaced = '';
+      try {
+        await localOnly.generateImage('x', path.join(tempDir, 'nope.png'));
+      } catch (error) {
+        surfaced = error.message;
+      }
+      if (!/backend down/.test(surfaced)) {
+        throw new Error(`The original local error must surface when there is no fallback, got: ${surfaced}`);
+      }
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
+
+    this.logger.info('Local image backend test completed successfully');
   }
 
   async testLogger() {
