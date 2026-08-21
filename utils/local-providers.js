@@ -57,6 +57,9 @@ const DEFAULT_IMAGE_STEPS = 30;
 const DEFAULT_IMAGE_CFG_SCALE = 7;
 const DEFAULT_SD_SAMPLER = 'DPM++ 2M';
 const DEFAULT_JOB_TIMEOUT_MS = 300000;
+const COMFY_TOKENS = ['__PROMPT__', '__NEGATIVE__', '__WIDTH__', '__HEIGHT__', '__SEED__', '__CKPT__'];
+const COMFY_POLL_INTERVAL_MS = 1500;
+const COMFY_TOKEN_PATTERN = /__(?:PROMPT|NEGATIVE|WIDTH|HEIGHT|SEED|CKPT)__/g;
 
 function normalizeBaseURL(baseURL) {
   if (typeof baseURL !== 'string') return null;
@@ -261,12 +264,116 @@ async function generateOpenAICompatImage(config, prompt, outputPath, http) {
   throw new Error('The local images endpoint returned neither b64_json nor a url');
 }
 
+function delay(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+// Substitute by token rather than by node id or class_type: a user can point
+// workflowPath at their own exported graph and only needs to paste the tokens
+// into the fields they want driven. Nothing breaks when they swap a sampler.
+function patchComfyWorkflow(workflow, values) {
+  const substitute = (node) => {
+    if (Array.isArray(node)) return node.map(substitute);
+
+    if (node && typeof node === 'object') {
+      const out = {};
+      for (const [key, value] of Object.entries(node)) out[key] = substitute(value);
+      return out;
+    }
+
+    if (typeof node === 'string') {
+      // A value that is exactly one token keeps the substituted native type,
+      // so width/height/seed stay numbers as ComfyUI requires
+      if (Object.prototype.hasOwnProperty.call(values, node)) return values[node];
+      return node.replace(COMFY_TOKEN_PATTERN, match =>
+        Object.prototype.hasOwnProperty.call(values, match) ? String(values[match]) : match
+      );
+    }
+
+    return node;
+  };
+
+  return substitute(workflow);
+}
+
+function workflowUsesTokens(workflow) {
+  const serialized = JSON.stringify(workflow);
+  return COMFY_TOKENS.some(token => serialized.includes(token));
+}
+
+function comfyViewURL(baseURL, image) {
+  // URLSearchParams is not in the project's eslint globals
+  const query = [
+    `filename=${encodeURIComponent(image.filename)}`,
+    `subfolder=${encodeURIComponent(image.subfolder || '')}`,
+    `type=${encodeURIComponent(image.type || 'output')}`
+  ].join('&');
+  return `${baseURL}/view?${query}`;
+}
+
+async function generateComfyUIImage(config, prompt, outputPath, http) {
+  if (!config.model) {
+    throw new Error(
+      'ComfyUI needs a checkpoint name. Pick one with: npm run walkthrough (or set LOCAL_IMAGE_MODEL).'
+    );
+  }
+
+  const workflowPath = config.workflowPath
+    || path.join(__dirname, '..', 'config', 'comfyui-workflow.default.json');
+  const template = JSON.parse(await fs.readFile(workflowPath, 'utf8'));
+
+  const patched = patchComfyWorkflow(template, {
+    __PROMPT__: prompt,
+    __NEGATIVE__: config.negativePrompt || '',
+    __WIDTH__: config.width,
+    __HEIGHT__: config.height,
+    __SEED__: Math.floor(Math.random() * 2147483647),
+    __CKPT__: config.model
+  });
+
+  const clientId = `lumen-${Math.random().toString(36).slice(2, 10)}`;
+  const submission = await http.post(
+    `${config.baseURL}/prompt`,
+    { prompt: patched, client_id: clientId },
+    { timeout: 30000 }
+  );
+
+  const promptId = submission.data && submission.data.prompt_id;
+  if (!promptId) throw new Error('ComfyUI did not return a prompt_id');
+
+  const deadline = Date.now() + config.timeoutMs;
+  let outputs = null;
+  while (Date.now() < deadline) {
+    const history = await http.get(`${config.baseURL}/history/${promptId}`, { timeout: 15000 });
+    const entry = history.data && history.data[promptId];
+    if (entry && entry.outputs) {
+      outputs = entry.outputs;
+      break;
+    }
+    await delay(COMFY_POLL_INTERVAL_MS);
+  }
+
+  if (!outputs) {
+    throw new Error(`ComfyUI did not finish within ${Math.round(config.timeoutMs / 1000)}s`);
+  }
+
+  const image = Object.values(outputs)
+    .flatMap(node => (node && node.images) || [])
+    .find(candidate => candidate && candidate.filename);
+  if (!image) throw new Error('ComfyUI finished but produced no image output');
+
+  await downloadToFile(comfyViewURL(config.baseURL, image), outputPath, http);
+  return outputPath;
+}
+
 async function generateLocalImage(config, prompt, outputPath, http = axios) {
   if (!config || !config.baseURL) throw new Error('No local image backend is configured');
 
   switch (config.backend) {
     case 'sdwebui':
       return generateSDWebUIImage(config, prompt, outputPath, http);
+    case 'comfyui':
+      return generateComfyUIImage(config, prompt, outputPath, http);
     case 'openai-compat':
       return generateOpenAICompatImage(config, prompt, outputPath, http);
     default:
@@ -286,5 +393,8 @@ module.exports = {
   probeLocalTTS,
   resolveLocalImageConfig,
   generateLocalImage,
-  writeBase64Image
+  writeBase64Image,
+  COMFY_TOKENS,
+  patchComfyWorkflow,
+  workflowUsesTokens
 };

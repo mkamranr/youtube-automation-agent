@@ -36,6 +36,7 @@ class SystemTest {
       { name: 'Local Provider Registry', test: () => this.testLocalProviderRegistry() },
       { name: 'Local Text Provider', test: () => this.testLocalTextProvider() },
       { name: 'Local Image Backends', test: () => this.testLocalImageBackends() },
+      { name: 'ComfyUI Backend', test: () => this.testComfyUIBackend() },
       { name: 'Slideshow Renderer', test: () => this.testSlideshowRenderer() },
       { name: 'Evergreen Template Topics', test: () => this.testEvergreenTopics() },
       { name: 'Walkthrough Module', test: () => this.testWalkthroughModule() },
@@ -1581,6 +1582,167 @@ class SystemTest {
     }
 
     this.logger.info('Local image backend test completed successfully');
+  }
+
+  async testComfyUIBackend() {
+    const fs = require('fs').promises;
+    const os = require('os');
+    const {
+      COMFY_TOKENS,
+      patchComfyWorkflow,
+      workflowUsesTokens,
+      resolveLocalImageConfig,
+      generateLocalImage
+    } = require('./utils/local-providers');
+
+    // The bundled template must exist and be a usable API-format graph
+    const templatePath = path.join(__dirname, 'config', 'comfyui-workflow.default.json');
+    const template = JSON.parse(await fs.readFile(templatePath, 'utf8'));
+    if (!workflowUsesTokens(template)) {
+      throw new Error('The bundled ComfyUI workflow carries none of the substitution tokens');
+    }
+    const classTypes = Object.values(template).map(node => node.class_type);
+    for (const required of ['CheckpointLoaderSimple', 'CLIPTextEncode', 'KSampler', 'VAEDecode', 'SaveImage']) {
+      if (!classTypes.includes(required)) {
+        throw new Error(`The bundled workflow is missing a ${required} node`);
+      }
+    }
+    if (COMFY_TOKENS.length !== 6) throw new Error('Expected six substitution tokens');
+
+    // Substitution must preserve native types: width/height/seed stay numbers
+    const patched = patchComfyWorkflow(template, {
+      __PROMPT__: 'a red circle',
+      __NEGATIVE__: 'blurry',
+      __WIDTH__: 1344,
+      __HEIGHT__: 768,
+      __SEED__: 12345,
+      __CKPT__: 'sdxl.safetensors'
+    });
+    const serialized = JSON.stringify(patched);
+    if (serialized.includes('__PROMPT__') || serialized.includes('__WIDTH__')) {
+      throw new Error('Tokens survived substitution');
+    }
+    if (!serialized.includes('a red circle')) throw new Error('The prompt was not substituted');
+    const latent = Object.values(patched).find(node => node.class_type === 'EmptyLatentImage');
+    if (latent.inputs.width !== 1344 || typeof latent.inputs.width !== 'number') {
+      throw new Error('Numeric tokens must substitute as numbers, not strings');
+    }
+    const sampler = Object.values(patched).find(node => node.class_type === 'KSampler');
+    if (sampler.inputs.seed !== 12345 || typeof sampler.inputs.seed !== 'number') {
+      throw new Error('The seed must substitute as a number');
+    }
+    // Node wiring is [nodeId, slot] pairs and must survive untouched
+    if (!Array.isArray(sampler.inputs.model) || sampler.inputs.model.length !== 2) {
+      throw new Error('Substitution corrupted the node wiring');
+    }
+
+    // A workflow with no tokens is left alone rather than mangled
+    const tokenless = { 1: { class_type: 'SaveImage', inputs: { filename_prefix: 'mine' } } };
+    if (workflowUsesTokens(tokenless)) throw new Error('workflowUsesTokens must be false for a tokenless graph');
+    if (JSON.stringify(patchComfyWorkflow(tokenless, { __PROMPT__: 'x' })) !== JSON.stringify(tokenless)) {
+      throw new Error('A tokenless workflow must pass through unchanged');
+    }
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-comfy-'));
+    const png = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==',
+      'base64'
+    );
+
+    try {
+      const config = resolveLocalImageConfig({
+        localMedia: {
+          image: { backend: 'comfyui', baseURL: 'http://127.0.0.1:8188', model: 'sdxl.safetensors' }
+        }
+      });
+
+      // submit -> poll -> fetch, in that order, with the queued state handled
+      const requests = [];
+      let historyCalls = 0;
+      const http = {
+        post: async (url, body) => {
+          requests.push(url);
+          if (!body.prompt || !body.client_id) throw new Error('Submission must carry prompt and client_id');
+          return { data: { prompt_id: 'abc-123' } };
+        },
+        get: async (url, config2) => {
+          requests.push(url);
+          if (url.includes('/history/')) {
+            historyCalls++;
+            // First poll: still queued, no outputs yet
+            if (historyCalls === 1) return { data: {} };
+            return {
+              data: {
+                'abc-123': {
+                  outputs: { 9: { images: [{ filename: 'out_001.png', subfolder: '', type: 'output' }] } }
+                }
+              }
+            };
+          }
+          if (config2.responseType !== 'arraybuffer') throw new Error('The image fetch must use arraybuffer');
+          return { data: png };
+        }
+      };
+
+      const outputPath = path.join(tempDir, 'comfy.png');
+      await generateLocalImage(config, 'a red circle', outputPath, http);
+
+      if (requests[0] !== 'http://127.0.0.1:8188/prompt') {
+        throw new Error(`Expected a submission to /prompt, got ${requests[0]}`);
+      }
+      if (!requests[1].includes('/history/abc-123')) {
+        throw new Error(`Expected polling of /history/abc-123, got ${requests[1]}`);
+      }
+      if (historyCalls < 2) throw new Error('A queued job must be polled until outputs appear');
+      const fetchUrl = requests[requests.length - 1];
+      if (!fetchUrl.includes('/view?') || !fetchUrl.includes('filename=out_001.png')) {
+        throw new Error(`Expected the output to be fetched from /view, got ${fetchUrl}`);
+      }
+      if (!(await fs.readFile(outputPath)).equals(png)) throw new Error('The ComfyUI output was not written');
+
+      // ComfyUI cannot run without a checkpoint — say so before submitting
+      const noModel = resolveLocalImageConfig({
+        localMedia: { image: { backend: 'comfyui', baseURL: 'http://127.0.0.1:8188' } }
+      });
+      let explained = false;
+      try {
+        await generateLocalImage(noModel, 'x', path.join(tempDir, 'x.png'), http);
+      } catch (error) {
+        explained = /checkpoint/i.test(error.message);
+      }
+      if (!explained) throw new Error('A missing ComfyUI checkpoint must produce a descriptive error');
+
+      // A job that never finishes must time out rather than hang forever
+      const stuck = { ...config, timeoutMs: 10 };
+      const stuckHttp = {
+        post: async () => ({ data: { prompt_id: 'stuck' } }),
+        get: async () => ({ data: {} })
+      };
+      let timedOut = false;
+      try {
+        await generateLocalImage(stuck, 'x', path.join(tempDir, 'stuck.png'), stuckHttp);
+      } catch (error) {
+        timedOut = /did not finish/i.test(error.message);
+      }
+      if (!timedOut) throw new Error('A stalled ComfyUI job must time out with a clear error');
+
+      // A finished job with no image output must not write a zero-byte file
+      const emptyHttp = {
+        post: async () => ({ data: { prompt_id: 'empty' } }),
+        get: async () => ({ data: { empty: { outputs: { 9: {} } } } })
+      };
+      let noImage = false;
+      try {
+        await generateLocalImage(config, 'x', path.join(tempDir, 'none.png'), emptyHttp);
+      } catch (error) {
+        noImage = /no image output/i.test(error.message);
+      }
+      if (!noImage) throw new Error('A job producing no images must raise a descriptive error');
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+
+    this.logger.info('ComfyUI backend test completed successfully');
   }
 
   async testLogger() {
