@@ -25,7 +25,7 @@ const PROVIDERS = {
     name: 'OpenRouter',
     baseURL: 'https://openrouter.ai/api/v1',
     defaultModel: 'openai/gpt-5.6-sol',
-    models: ['openai/gpt-5.6-sol', 'anthropic/claude-fable-5', 'google/gemini-3.7-flash', 'moonshotai/kimi-k3', 'z-ai/glm-5.3'],
+    models: ['openai/gpt-5.6-sol', 'google/gemini-3.7-flash', 'moonshotai/kimi-k3', 'z-ai/glm-5.3'],
     envKey: 'OPENROUTER_API_KEY',
   },
   kimi: {

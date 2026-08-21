@@ -152,7 +152,7 @@ graph LR
 | **LM Studio** (local) | any model you load | `localhost:1234/v1` | free (your hardware) |
 | **Custom local server** | llama.cpp, vLLM, LocalAI, TGI | you supply the URL | free (your hardware) |
 
-Additional integrations: Anthropic Claude (`claude-fable-5`), ElevenLabs (Eleven v3 TTS), Replicate (Wan 2.7 video), local models via Ollama, any OpenAI-compatible endpoint.
+Additional integrations: ElevenLabs (Eleven v3 TTS), Replicate (Wan 2.7 video), local models via Ollama, any OpenAI-compatible endpoint.
 
 ### Using locally hosted models
 
@@ -387,24 +387,36 @@ Each stage has graceful fallbacks. If a paid API key isn't configured, the syste
 
 ### Custom AI provider
 
+Every text provider in `utils/ai-text-service.js` — cloud and local alike — is
+the same `openai` client pointed at a different `baseURL`, so adding one is a
+matter of supplying a URL, a key, and a model:
+
 ```javascript
 // utils/ai-service.js
-const Anthropic = require('@anthropic-ai/sdk');
+const OpenAI = require('openai');
 
-class ClaudeAIService {
-  constructor(apiKey) {
-    this.client = new Anthropic({ apiKey });
+class CustomAIService {
+  constructor(apiKey, baseURL, model) {
+    this.client = new OpenAI({ apiKey, baseURL });
+    this.model = model;
   }
   async generateContent(prompt) {
-    const message = await this.client.messages.create({
-      model: 'claude-fable-5',
-      max_tokens: 1024,
-      messages: [{ role: 'user', content: prompt }]
+    const response = await this.client.chat.completions.create({
+      model: this.model,
+      messages: [{ role: 'user', content: prompt }],
+      // Cloud gpt-5.x wants max_completion_tokens; most local runtimes only
+      // know max_tokens. AITextService sends one and retries with the other.
+      max_tokens: 1024
     });
-    return message.content[0].text;
+    return response.choices[0].message.content;
   }
 }
 ```
+
+To register it as a selectable provider instead, add an entry to the `PROVIDERS`
+map in `utils/ai-text-service.js` with its `baseURL`, `defaultModel`, `models`,
+and `envKey`, and a matching entry in the `AI_PROVIDER_GUIDE` map in
+`walkthrough.js` so the wizard can offer it.
 
 ### Custom content types
 
@@ -457,7 +469,7 @@ If this was useful, check out:
 
 - [darkzloop](https://github.com/darkzOGx/darkzloop): terminal agent runner that turns any LLM into a disciplined software engineer (FSM control, model-agnostic, BYO auth)
 - [darkzBOX](https://github.com/darkzOGx/darkzBOX): open-source Instantly.ai clone with smart automated email replies
-- [open-sales-researcher](https://github.com/darkzOGx/open-sales-researcher): autonomous B2B company research. Works with Claude Code, Cursor, Copilot.
+- [open-sales-researcher](https://github.com/darkzOGx/open-sales-researcher): autonomous B2B company research. Works with Cursor, Copilot.
 - [darkzseo](https://github.com/darkzOGx/darkzseo): SEO tooling
 
 ## Built by

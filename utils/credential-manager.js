@@ -228,7 +228,7 @@ class CredentialManager {
   async setupOpenRouterCredentials() {
     console.log(chalk.cyan('\nOpenRouter Setup'));
     console.log(chalk.gray('Get your API key from: https://openrouter.ai/keys'));
-    console.log(chalk.gray('One key gives access to 400+ models (OpenAI, Claude, Gemini, Kimi, GLM, etc.)'));
+    console.log(chalk.gray('One key gives access to 400+ models (OpenAI, Gemini, Kimi, GLM, etc.)'));
 
     const answers = await inquirer.prompt([
       {

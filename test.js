@@ -1178,7 +1178,6 @@ class SystemTest {
 
     const currentOpenRouterModels = [
       'openai/gpt-5.6-sol',
-      'anthropic/claude-fable-5',
       'google/gemini-3.7-flash',
       'moonshotai/kimi-k3',
       'z-ai/glm-5.3'
