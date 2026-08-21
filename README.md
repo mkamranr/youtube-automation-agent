@@ -22,7 +22,7 @@ See the complete release history in [CHANGELOG.md](CHANGELOG.md).
 - **Self-hosted:** your credentials, media, and channel data stay under your control.
 - **Approval-first:** nothing is scheduled until quality, rights, and human-review gates pass by default.
 - **Strategy-driven:** give the Autonomous Channel Operator an objective, audience, pillars, cadence, and guardrails; it turns them into researched content plans and production runs.
-- **Provider-flexible:** use Gemini, OpenAI, OpenRouter, Kimi, MiMo, GLM, or another OpenAI-compatible endpoint.
+- **Provider-flexible:** use Gemini, OpenAI, OpenRouter, Kimi, MiMo, GLM, another OpenAI-compatible endpoint, or run text, images, and narration on your own locally hosted models.
 - **Observable:** follow persistent generation jobs, failures, review state, publishing, and local activation milestones from the dashboard.
 
 <!-- Launch gate: add only a real 30–45 second dashboard demo captured from a verified end-to-end run. -->
@@ -148,8 +148,48 @@ graph LR
 | **Kimi (Moonshot AI)** | Kimi K3, K2.7 Code, K2.6 | `api.moonshot.ai/v1` | provider pricing |
 | **MiMo (Xiaomi)** | MiMo V2.5 Pro, V2.5 | `api.xiaomimimo.com/v1` | provider pricing |
 | **GLM (Zhipu AI)** | GLM-5.3, 5.2, 5.1 | `api.z.ai/api/paas/v4/` | provider pricing |
+| **Ollama** (local) | any model you pull | `localhost:11434/v1` | free (your hardware) |
+| **LM Studio** (local) | any model you load | `localhost:1234/v1` | free (your hardware) |
+| **Custom local server** | llama.cpp, vLLM, LocalAI, TGI | you supply the URL | free (your hardware) |
 
 Additional integrations: Anthropic Claude (`claude-fable-5`), ElevenLabs (Eleven v3 TTS), Replicate (Wan 2.7 video), local models via Ollama, any OpenAI-compatible endpoint.
+
+### Using locally hosted models
+
+You can run the whole pipeline on your own hardware — no API key, no per-request
+cost, and nothing leaving your machine. Pick a local option during
+`npm run walkthrough` and the wizard probes your server and lists the models you
+already have installed.
+
+**Text** — any server speaking the OpenAI chat-completions API:
+
+| Runtime | Default base URL |
+| --- | --- |
+| Ollama | `http://localhost:11434/v1` |
+| LM Studio | `http://localhost:1234/v1` |
+| llama.cpp / vLLM / LocalAI / TGI | you supply the URL |
+
+**Images** — Stable Diffusion WebUI (Automatic1111, Forge, reForge) via
+`/sdapi/v1/txt2img`, ComfyUI via a bundled txt2img workflow, or any
+OpenAI-compatible `/v1/images/generations` endpoint.
+
+**Narration** — any server exposing `/v1/audio/speech`, such as
+openedai-speech or Kokoro-FastAPI.
+
+Each capability is chosen independently, so local text with cloud images (or the
+reverse) is a supported setup. When a local backend is configured it is tried
+first; if it fails, the agent falls back to whatever cloud providers you have
+configured.
+
+**Bringing your own ComfyUI workflow:** export it with *Save (API Format)*, paste
+the tokens `__PROMPT__`, `__NEGATIVE__`, `__WIDTH__`, `__HEIGHT__`, `__SEED__`,
+and `__CKPT__` into the fields you want the agent to drive, and point
+`COMFYUI_WORKFLOW_PATH` at the file. Tokens the agent does not find are simply
+left alone. The bundled default workflow does not read the `steps` or `cfgScale`
+settings — those only apply to Stable Diffusion WebUI.
+
+Local generation is slower than cloud. A ComfyUI job has a 300-second default
+timeout, adjustable with `LOCAL_IMAGE_TIMEOUT_MS`.
 
 ## Configuration
 

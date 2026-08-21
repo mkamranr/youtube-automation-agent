@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added locally hosted models as first-class providers. Text generation against any OpenAI-compatible server (Ollama and LM Studio presets, plus a custom URL), images through Stable Diffusion WebUI, ComfyUI, or a local `/v1/images/generations` endpoint, and narration through a local `/v1/audio/speech` endpoint. Both setup wizards probe the server and list the models you have installed. Each capability is selected independently, so local and cloud providers can be mixed.
+
 ## v2.6.0 — 2026-08-20
 
 - Added a user-triggered Production Readiness Gate with live text, narration, YouTube-access, local audio/video MP4, and queued-metadata probes; paid image verification is explicit opt-in

@@ -143,8 +143,8 @@ class ProductionReadinessService {
   async probeImage(tempDir, includePaidMedia) {
     if (this.probes.image) return this.probes.image({ tempDir, includePaidMedia });
     const generator = new AIVideoGenerator(this.credentialManager.credentials || {});
-    if (!generator.openai && !generator.gemini) {
-      return { status: 'warning', message: 'No AI image provider is configured; gradient visuals will be used.', remediation: 'Configure OpenAI or Gemini image access if generated visuals are required.' };
+    if (!generator.openai && !generator.gemini && !generator.localImage) {
+      return { status: 'warning', message: 'No AI image provider is configured; gradient visuals will be used.', remediation: 'Configure OpenAI, Gemini, or a local image backend (Stable Diffusion WebUI, ComfyUI) if generated visuals are required.' };
     }
     if (!includePaidMedia) {
       return { status: 'skipped', message: 'Provider is configured; the paid live image probe was not requested.', remediation: 'Enable “Include paid image probe” on the next readiness run to verify image generation.' };
@@ -231,8 +231,8 @@ class ProductionReadinessService {
 
   remediationFor(id) {
     const messages = {
-      text_provider: 'Run npm run walkthrough, verify the selected model, and confirm provider credits or quota.',
-      image_provider: 'Verify paid image access or rely on the built-in gradient visual fallback.',
+      text_provider: 'Run npm run walkthrough, verify the selected model, and confirm provider credits, quota, or that your local server is running.',
+      image_provider: 'Verify paid image access, configure a local image backend, or rely on the built-in gradient visual fallback.',
       voice_narration: 'Configure OpenAI, Gemini TTS, ElevenLabs with a voice ID, or Azure Speech, then rerun.',
       video_assembly: 'Run npm install to restore ffmpeg-static, or configure FFMPEG_PATH to a working binary.',
       youtube_access: 'Reconnect YouTube in npm run walkthrough and ensure the Google account owns a channel.',
