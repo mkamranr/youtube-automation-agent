@@ -5,6 +5,15 @@ const inquirer = require('inquirer');
 const chalk = require('chalk');
 const { Logger } = require('./logger');
 const { PROVIDERS, GEMINI_MODELS, GEMINI_DEFAULT_MODEL } = require('./ai-text-service');
+const {
+  LOCAL_TEXT_RUNTIMES,
+  LOCAL_IMAGE_BACKENDS,
+  isValidBaseURL,
+  normalizeBaseURL,
+  probeLocalText,
+  probeLocalImage,
+  probeLocalTTS
+} = require('./local-providers');
 
 class CredentialManager {
   constructor() {
@@ -340,6 +349,162 @@ class CredentialManager {
     console.log(chalk.green('GLM credentials configured successfully!'));
   }
 
+  // Locally hosted text model (Ollama, LM Studio, llama.cpp, vLLM, ...)
+  async setupLocalTextCredentials(runtimeId) {
+    const runtime = LOCAL_TEXT_RUNTIMES[runtimeId];
+    console.log(chalk.cyan(`\n${runtime.label}`));
+    console.log(chalk.gray(runtime.docs));
+
+    const { baseURL } = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'baseURL',
+        message: 'Base URL of your local server:',
+        default: runtime.defaultBaseURL || undefined,
+        validate: input => isValidBaseURL(input) || 'Enter a valid http:// or https:// URL'
+      }
+    ]);
+
+    const { apiKey } = await inquirer.prompt([
+      {
+        type: 'password',
+        name: 'apiKey',
+        mask: '*',
+        message: 'Bearer token (press Enter if your server does not need one):'
+      }
+    ]);
+
+    console.log(chalk.gray('Asking the server which models it has...'));
+    const probe = await probeLocalText(baseURL, apiKey.trim());
+
+    let model;
+    if (probe.ok && probe.models.length) {
+      ({ model } = await inquirer.prompt([
+        { type: 'list', name: 'model', message: 'Select a model:', choices: probe.models }
+      ]));
+    } else {
+      if (!probe.ok) console.log(chalk.yellow(`⚠️  ${probe.error}`));
+      ({ model } = await inquirer.prompt([
+        {
+          type: 'input',
+          name: 'model',
+          message: 'Model name to request:',
+          validate: input => input.length > 0 || 'A model name is required'
+        }
+      ]));
+    }
+
+    this.credentials.aiProvider = {
+      provider: runtimeId,
+      baseURL: normalizeBaseURL(baseURL),
+      apiKey: apiKey.trim(),
+      model
+    };
+
+    await this.saveCredentials();
+    console.log(chalk.green('✅ Local model server configured successfully!'));
+  }
+
+  // Locally hosted image and narration backends. Optional, and independent of
+  // whichever provider generates text.
+  async setupLocalMediaCredentials() {
+    const { configure } = await inquirer.prompt([
+      {
+        type: 'confirm',
+        name: 'configure',
+        message: 'Configure a local image or voice server?',
+        default: false
+      }
+    ]);
+    if (!configure) return;
+
+    const { backendId } = await inquirer.prompt([
+      {
+        type: 'list',
+        name: 'backendId',
+        message: 'Local image backend:',
+        choices: [
+          ...Object.entries(LOCAL_IMAGE_BACKENDS).map(([value, backend]) => ({ name: backend.label, value })),
+          { name: 'Skip images', value: null }
+        ]
+      }
+    ]);
+
+    if (backendId) {
+      const backend = LOCAL_IMAGE_BACKENDS[backendId];
+      console.log(chalk.gray(backend.docs));
+
+      const { baseURL } = await inquirer.prompt([
+        {
+          type: 'input',
+          name: 'baseURL',
+          message: 'Image server base URL:',
+          default: backend.defaultBaseURL,
+          validate: input => isValidBaseURL(input) || 'Enter a valid http:// or https:// URL'
+        }
+      ]);
+
+      const probe = await probeLocalImage(backendId, baseURL);
+      if (!probe.ok) console.log(chalk.yellow(`⚠️  ${probe.error}`));
+
+      let model = null;
+      if (probe.models.length) {
+        ({ model } = await inquirer.prompt([
+          { type: 'list', name: 'model', message: 'Checkpoint:', choices: probe.models }
+        ]));
+      } else if (backendId === 'comfyui') {
+        ({ model } = await inquirer.prompt([
+          {
+            type: 'input',
+            name: 'model',
+            message: 'Checkpoint filename (ComfyUI requires one):',
+            validate: input => input.length > 0 || 'A checkpoint filename is required'
+          }
+        ]));
+      }
+
+      this.credentials.localMedia = this.credentials.localMedia || {};
+      this.credentials.localMedia.image = { backend: backendId, baseURL: normalizeBaseURL(baseURL), model };
+      await this.saveCredentials();
+      console.log(chalk.green('✅ Local image backend configured!'));
+    }
+
+    const { configureTTS } = await inquirer.prompt([
+      {
+        type: 'confirm',
+        name: 'configureTTS',
+        message: 'Configure a local voice server (OpenAI-compatible /audio/speech)?',
+        default: false
+      }
+    ]);
+    if (!configureTTS) return;
+
+    const answers = await inquirer.prompt([
+      {
+        type: 'input',
+        name: 'baseURL',
+        message: 'Voice server base URL:',
+        default: 'http://127.0.0.1:8000/v1',
+        validate: input => isValidBaseURL(input) || 'Enter a valid http:// or https:// URL'
+      },
+      { type: 'input', name: 'model', message: 'Voice model:', default: 'tts-1' },
+      { type: 'input', name: 'voice', message: 'Voice name:', default: 'alloy' }
+    ]);
+
+    const ttsProbe = await probeLocalTTS(answers.baseURL);
+    if (!ttsProbe.ok) console.log(chalk.yellow(`⚠️  ${ttsProbe.error}`));
+
+    this.credentials.localMedia = this.credentials.localMedia || {};
+    this.credentials.localMedia.tts = {
+      baseURL: normalizeBaseURL(answers.baseURL),
+      model: answers.model,
+      voice: answers.voice
+    };
+
+    await this.saveCredentials();
+    console.log(chalk.green('✅ Local voice server configured!'));
+  }
+
   // Azure Speech Services (TTS)
   async setupAzureSpeechCredentials() {
     console.log(chalk.cyan('\n🎙️  Azure Speech Services Setup'));
@@ -612,6 +777,7 @@ class CredentialManager {
     const setupSteps = [
       { name: '🎬 YouTube API', action: () => this.setupYouTubeCredentials() },
       { name: '🤖 AI Service (OpenAI/Gemini)', action: () => this.setupAIService() },
+      { name: '🖥️  Local Image/Voice Servers (optional)', action: () => this.setupLocalMediaCredentials() },
       { name: '🎙️  Text-to-Speech Service', action: () => this.setupTTSService() },
       { name: '📺 Channel Configuration', action: () => this.setupChannelConfig() },
       { name: '📝 Content Configuration', action: () => this.setupContentConfig() }
@@ -642,6 +808,9 @@ class CredentialManager {
           { name: 'Kimi (Moonshot AI — K3)', value: 'kimi' },
           { name: 'MiMo (Xiaomi — V2.5 Pro)', value: 'mimo' },
           { name: 'GLM (Zhipu AI — GLM-5.3)', value: 'glm' },
+          { name: 'Local — Ollama (no API key, runs on your machine)', value: 'ollama' },
+          { name: 'Local — LM Studio', value: 'lmstudio' },
+          { name: 'Local — other OpenAI-compatible server', value: 'custom' },
         ]
       }
     ]);
@@ -653,6 +822,10 @@ class CredentialManager {
       case 'kimi': return await this.setupKimiCredentials();
       case 'mimo': return await this.setupMiMoCredentials();
       case 'glm': return await this.setupGLMCredentials();
+      case 'ollama':
+      case 'lmstudio':
+      case 'custom':
+        return await this.setupLocalTextCredentials(service);
     }
   }
 
