@@ -38,6 +38,7 @@ class SystemTest {
       { name: 'Local Image Backends', test: () => this.testLocalImageBackends() },
       { name: 'ComfyUI Backend', test: () => this.testComfyUIBackend() },
       { name: 'Local Narration', test: () => this.testLocalNarration() },
+      { name: 'Local Media Setup Surfaces', test: () => this.testLocalMediaSetupSurfaces() },
       { name: 'Slideshow Renderer', test: () => this.testSlideshowRenderer() },
       { name: 'Evergreen Template Topics', test: () => this.testEvergreenTopics() },
       { name: 'Walkthrough Module', test: () => this.testWalkthroughModule() },
@@ -1246,6 +1247,24 @@ class SystemTest {
       throw new Error('A 401 must mention authorization');
     }
 
+    // The 404 path hint must fit what is being probed: a ComfyUI base URL must
+    // NOT end in /v1, so the advice given to text servers is actively wrong there
+    const notFound = () => ({
+      get: async () => {
+        const error = new Error('Request failed with status code 404');
+        error.response = { status: 404 };
+        throw error;
+      }
+    });
+    const comfy404 = await probeLocalImage('comfyui', 'http://127.0.0.1:8188', notFound());
+    if (!/ComfyUI/.test(comfy404.error) || /usually end in \/v1/.test(comfy404.error)) {
+      throw new Error(`A ComfyUI 404 must not advise a /v1 suffix, got: ${comfy404.error}`);
+    }
+    const text404 = await probeLocalText('http://localhost:11434/v1', '', notFound());
+    if (!/usually end in \/v1/.test(text404.error)) {
+      throw new Error(`A text-server 404 must still suggest the /v1 suffix, got: ${text404.error}`);
+    }
+
     // Probes parse each server's real response shape, through the injected client
     const requested = [];
     const textHttp = {
@@ -1428,6 +1447,7 @@ class SystemTest {
     const envKeys = [
       'LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_IMAGE_MODEL', 'LOCAL_IMAGE_SIZE',
       'LOCAL_IMAGE_STEPS', 'LOCAL_IMAGE_CFG_SCALE', 'LOCAL_IMAGE_NEGATIVE_PROMPT',
+      'LOCAL_IMAGE_SAMPLER', 'LOCAL_IMAGE_TIMEOUT_MS', 'COMFYUI_WORKFLOW_PATH',
       'LOCAL_TTS_BASE_URL', 'OPENAI_API_KEY', 'GEMINI_API_KEY'
     ];
     const savedEnv = {};
@@ -1437,6 +1457,8 @@ class SystemTest {
     }
 
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-local-image-'));
+    // Anything the pipeline writes to its real output folders during this test
+    const strays = [];
 
     try {
       // Nothing configured -> no local backend
@@ -1453,6 +1475,48 @@ class SystemTest {
         throw new Error(`Default local image size must be 1344x768, got ${fromCreds.width}x${fromCreds.height}`);
       }
       if (fromCreds.steps !== 30) throw new Error('Default step count must be 30');
+      if (fromCreds.sampler !== 'DPM++ 2M') throw new Error('The default SD sampler must be applied');
+
+      // LOCAL_IMAGE_SAMPLER fills in when credentials do not name a sampler
+      process.env.LOCAL_IMAGE_SAMPLER = 'Euler a';
+      const envSampler = resolveLocalImageConfig({
+        localMedia: { image: { backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860' } }
+      });
+      if (envSampler.sampler !== 'Euler a') throw new Error('LOCAL_IMAGE_SAMPLER was not applied');
+
+      // Credentials win over the environment for every field, not just the base URL
+      process.env.LOCAL_IMAGE_BACKEND = 'comfyui';
+      process.env.LOCAL_IMAGE_BASE_URL = 'http://127.0.0.1:8188';
+      process.env.LOCAL_IMAGE_MODEL = 'env-checkpoint.safetensors';
+      process.env.LOCAL_IMAGE_SIZE = '512x512';
+      process.env.LOCAL_IMAGE_STEPS = '8';
+      process.env.LOCAL_IMAGE_CFG_SCALE = '2';
+      process.env.LOCAL_IMAGE_NEGATIVE_PROMPT = 'env-negative';
+      const bothSet = resolveLocalImageConfig({
+        localMedia: {
+          image: {
+            backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860', model: 'creds.safetensors',
+            width: 1344, height: 768, steps: 30, cfgScale: 7,
+            negativePrompt: 'creds-negative', sampler: 'DPM++ 2M SDE'
+          }
+        }
+      });
+      const credsWin = {
+        backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860', model: 'creds.safetensors',
+        width: 1344, height: 768, steps: 30, cfgScale: 7,
+        negativePrompt: 'creds-negative', sampler: 'DPM++ 2M SDE'
+      };
+      for (const [key, expected] of Object.entries(credsWin)) {
+        if (bothSet[key] !== expected) {
+          throw new Error(`With credentials and env both set, credentials must win for "${key}" — got ${bothSet[key]}`);
+        }
+      }
+      for (const key of [
+        'LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_IMAGE_MODEL', 'LOCAL_IMAGE_SIZE',
+        'LOCAL_IMAGE_STEPS', 'LOCAL_IMAGE_CFG_SCALE', 'LOCAL_IMAGE_NEGATIVE_PROMPT', 'LOCAL_IMAGE_SAMPLER'
+      ]) {
+        delete process.env[key];
+      }
 
       // Environment fallback, including WIDTHxHEIGHT parsing
       process.env.LOCAL_IMAGE_BACKEND = 'comfyui';
@@ -1570,8 +1634,23 @@ class SystemTest {
 
       // A local-only setup must not fall through to simulated gradients
       const assets = await generator.generateVisualAssets('a red circle', 'modern', 1);
+      strays.push(...assets);
       if (!assets.length || !assets[0].endsWith('.png')) {
         throw new Error('generateVisualAssets must produce real images from a local-only setup');
+      }
+
+      // ...and neither must the thumbnail: its provider guard is a separate one,
+      // and a simulated .info file gets recorded as a real AI-generated thumbnail.
+      const thumbnail = await generator.generateThumbnail({ title: 'A Local Thumbnail' }, 'modern');
+      if (thumbnail && thumbnail.path) strays.push(thumbnail.path);
+      if (thumbnail.simulated) {
+        throw new Error('generateThumbnail must not simulate when a local image backend is configured');
+      }
+      if (!thumbnail.path.endsWith('.png')) {
+        throw new Error(`generateThumbnail must produce a real image, got ${thumbnail.path}`);
+      }
+      if (!(await fs.readFile(thumbnail.path)).equals(png)) {
+        throw new Error('generateThumbnail did not reach the local image backend');
       }
 
       // Local failure falls through to a cloud provider when one exists...
@@ -1606,8 +1685,42 @@ class SystemTest {
       if (!/backend down/.test(surfaced)) {
         throw new Error(`The original local error must surface when there is no fallback, got: ${surfaced}`);
       }
+
+      // A transport failure at generation time gets the same plain-language
+      // translation the setup probes give, not a raw socket error
+      const refusedHttp = {
+        post: async () => {
+          const error = new Error('connect ECONNREFUSED 127.0.0.1:7860');
+          error.code = 'ECONNREFUSED';
+          throw error;
+        }
+      };
+      let refusedMessage = '';
+      try {
+        await generateLocalImage(sdConfig, 'x', path.join(tempDir, 'refused.png'), refusedHttp);
+      } catch (error) {
+        refusedMessage = error.message;
+      }
+      if (!/listening/i.test(refusedMessage) || !/Stable Diffusion WebUI/.test(refusedMessage)) {
+        throw new Error(`A refused connection must be translated at generation time, got: ${refusedMessage}`);
+      }
+
+      // ...while the adapters' own polished messages must survive untranslated
+      let stillDescriptive = '';
+      try {
+        await generateLocalImage(sdConfig, 'x', path.join(tempDir, 'empty2.png'), emptyHttp);
+      } catch (error) {
+        stillDescriptive = error.message;
+      }
+      if (!/returned no image data/i.test(stillDescriptive)) {
+        throw new Error(`Existing adapter messages must survive the translation, got: ${stillDescriptive}`);
+      }
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
+      // Real output folders must not accumulate a file on every test run
+      for (const stray of strays) {
+        await fs.unlink(stray).catch(() => {});
+      }
       for (const key of envKeys) {
         if (savedEnv[key] === undefined) delete process.env[key];
         else process.env[key] = savedEnv[key];
@@ -1642,6 +1755,18 @@ class SystemTest {
     }
     if (COMFY_TOKENS.length !== 6) throw new Error('Expected six substitution tokens');
 
+    // Every token in the exported list must actually substitute. The regex is
+    // derived from the list; this catches anyone re-hardcoding one of the two.
+    const inlineValues = {};
+    COMFY_TOKENS.forEach((token, index) => { inlineValues[token] = `value-${index}`; });
+    const inlineGraph = { 1: { inputs: { text: COMFY_TOKENS.map(token => `before ${token} after`).join(' | ') } } };
+    const inlineDone = JSON.stringify(patchComfyWorkflow(inlineGraph, inlineValues));
+    for (const token of COMFY_TOKENS) {
+      if (inlineDone.includes(token)) {
+        throw new Error(`The substitution pattern does not cover ${token} — it drifted from COMFY_TOKENS`);
+      }
+    }
+
     // Substitution must preserve native types: width/height/seed stay numbers
     const patched = patchComfyWorkflow(template, {
       __PROMPT__: 'a red circle',
@@ -1674,6 +1799,19 @@ class SystemTest {
     if (workflowUsesTokens(tokenless)) throw new Error('workflowUsesTokens must be false for a tokenless graph');
     if (JSON.stringify(patchComfyWorkflow(tokenless, { __PROMPT__: 'x' })) !== JSON.stringify(tokenless)) {
       throw new Error('A tokenless workflow must pass through unchanged');
+    }
+
+    // Same isolation as testLocalImageBackends: a LOCAL_IMAGE_* value in the
+    // caller's environment must not leak into what these resolvers produce.
+    const envKeys = [
+      'LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_IMAGE_MODEL', 'LOCAL_IMAGE_SIZE',
+      'LOCAL_IMAGE_STEPS', 'LOCAL_IMAGE_CFG_SCALE', 'LOCAL_IMAGE_NEGATIVE_PROMPT',
+      'LOCAL_IMAGE_SAMPLER', 'LOCAL_IMAGE_TIMEOUT_MS', 'COMFYUI_WORKFLOW_PATH'
+    ];
+    const savedEnv = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
     }
 
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-comfy-'));
@@ -1771,8 +1909,61 @@ class SystemTest {
         noImage = /no image output/i.test(error.message);
       }
       if (!noImage) throw new Error('A job producing no images must raise a descriptive error');
+
+      // A dropped connection mid-render must be retried until the deadline
+      // rather than escaping as a raw axios error and losing the job
+      let flakyPolls = 0;
+      const flakyHttp = {
+        post: async () => ({ data: { prompt_id: 'flaky' } }),
+        get: async (url, config2) => {
+          if (url.includes('/history/')) {
+            flakyPolls++;
+            if (flakyPolls === 1) {
+              const error = new Error('socket hang up');
+              error.code = 'ECONNRESET';
+              throw error;
+            }
+            return {
+              data: {
+                flaky: { outputs: { 9: { images: [{ filename: 'out_002.png', subfolder: '', type: 'output' }] } } }
+              }
+            };
+          }
+          if (config2.responseType !== 'arraybuffer') throw new Error('The image fetch must use arraybuffer');
+          return { data: png };
+        }
+      };
+      const flakyOut = path.join(tempDir, 'flaky.png');
+      await generateLocalImage(config, 'x', flakyOut, flakyHttp);
+      if (flakyPolls < 2) throw new Error('A transient poll failure must be retried, not fatal');
+      if (!(await fs.readFile(flakyOut)).equals(png)) {
+        throw new Error('A job that survived a transient poll failure must still be written');
+      }
+
+      // ...but a poll that never recovers reports the translated transport cause
+      const deadHttp = {
+        post: async () => ({ data: { prompt_id: 'dead' } }),
+        get: async () => {
+          const error = new Error('connect ECONNREFUSED 127.0.0.1:8188');
+          error.code = 'ECONNREFUSED';
+          throw error;
+        }
+      };
+      let deadMessage = '';
+      try {
+        await generateLocalImage({ ...config, timeoutMs: 10 }, 'x', path.join(tempDir, 'dead.png'), deadHttp);
+      } catch (error) {
+        deadMessage = error.message;
+      }
+      if (!/listening/i.test(deadMessage) || !/ComfyUI/.test(deadMessage)) {
+        throw new Error(`A poll loop that never recovers must explain itself, got: ${deadMessage}`);
+      }
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
     }
 
     this.logger.info('ComfyUI backend test completed successfully');
@@ -1812,7 +2003,19 @@ class SystemTest {
       process.env.LOCAL_TTS_VOICE = 'nova';
       const fromEnv = resolveLocalTTSConfig({});
       if (fromEnv.voice !== 'nova') throw new Error('LOCAL_TTS_VOICE was not applied');
-      for (const key of ['LOCAL_TTS_BASE_URL', 'LOCAL_TTS_VOICE']) delete process.env[key];
+
+      // Credentials win when both are configured
+      process.env.LOCAL_TTS_MODEL = 'env-tts';
+      const bothSet = resolveLocalTTSConfig({
+        localMedia: { tts: { baseURL: 'http://127.0.0.1:8000/v1', model: 'creds-tts', voice: 'shimmer' } }
+      });
+      const ttsCredsWin = { baseURL: 'http://127.0.0.1:8000/v1', model: 'creds-tts', voice: 'shimmer' };
+      for (const [key, expected] of Object.entries(ttsCredsWin)) {
+        if (bothSet[key] !== expected) {
+          throw new Error(`With credentials and env both set, credentials must win for "${key}" — got ${bothSet[key]}`);
+        }
+      }
+      for (const key of ['LOCAL_TTS_BASE_URL', 'LOCAL_TTS_VOICE', 'LOCAL_TTS_MODEL']) delete process.env[key];
 
       // The adapter posts an OpenAI-shaped speech request and writes the bytes
       const posted = [];
@@ -1875,6 +2078,59 @@ class SystemTest {
       };
       await withFallback.generateTTSAudio('x', path.join(tempDir, 'fallback.mp3'));
       if (!fellBack) throw new Error('A failing local narration server must fall through to the next provider');
+
+      // ...and with nothing to fall back to, the real cause must surface instead
+      // of a simulated .info path the pipeline records as a real .mp3
+      const localOnly = new AIVideoGenerator(
+        { localMedia: { tts: { baseURL: 'http://127.0.0.1:8000/v1' } } },
+        { http: failing }
+      );
+      const soloPath = path.join(tempDir, 'solo.mp3');
+      let surfaced = '';
+      try {
+        await localOnly.generateTTSAudio('x', soloPath);
+      } catch (error) {
+        surfaced = error.message;
+      }
+      if (!/tts down/.test(surfaced)) {
+        throw new Error(`A local-only narration failure must surface its cause, got: ${surfaced}`);
+      }
+      let simulated = true;
+      try {
+        await fs.access(soloPath + '.info');
+      } catch (error) {
+        simulated = false;
+      }
+      if (simulated) throw new Error('A local-only narration failure must not write a simulated .info file');
+
+      // A transport failure gets the setup-time translation, not a raw socket error
+      const refused = {
+        post: async () => {
+          const error = new Error('connect ECONNREFUSED 127.0.0.1:8000');
+          error.code = 'ECONNREFUSED';
+          throw error;
+        }
+      };
+      let refusedMessage = '';
+      try {
+        await generateLocalTTS(config, 'x', path.join(tempDir, 'refused.mp3'), refused);
+      } catch (error) {
+        refusedMessage = error.message;
+      }
+      if (!/listening/i.test(refusedMessage) || !/narration server/i.test(refusedMessage)) {
+        throw new Error(`A refused narration connection must be translated, got: ${refusedMessage}`);
+      }
+
+      // ...while the adapter's own polished message survives untranslated
+      let stillDescriptive = '';
+      try {
+        await generateLocalTTS(config, 'x', path.join(tempDir, 'empty2.mp3'), emptyHttp);
+      } catch (error) {
+        stillDescriptive = error.message;
+      }
+      if (!/returned empty audio/i.test(stillDescriptive)) {
+        throw new Error(`Existing adapter messages must survive the translation, got: ${stillDescriptive}`);
+      }
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
       for (const key of envKeys) {
@@ -1884,6 +2140,256 @@ class SystemTest {
     }
 
     this.logger.info('Local narration test completed successfully');
+  }
+
+  // The two setup surfaces and the two capability summaries, driven with a
+  // scripted inquirer so the interactive paths are actually covered.
+  async testLocalMediaSetupSurfaces() {
+    const inquirer = require('inquirer');
+    const { SetupWalkthrough } = require('./walkthrough');
+    const { YouTubeAutomationAgent } = require('./index');
+
+    const envKeys = [
+      'LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_IMAGE_MODEL', 'LOCAL_IMAGE_SIZE',
+      'LOCAL_IMAGE_STEPS', 'LOCAL_IMAGE_CFG_SCALE', 'LOCAL_IMAGE_NEGATIVE_PROMPT',
+      'LOCAL_IMAGE_SAMPLER', 'LOCAL_IMAGE_TIMEOUT_MS', 'COMFYUI_WORKFLOW_PATH',
+      'LOCAL_TTS_BASE_URL', 'LOCAL_TTS_MODEL', 'LOCAL_TTS_VOICE',
+      'LOCAL_AI_BASE_URL', 'LOCAL_AI_MODEL', 'LOCAL_AI_API_KEY',
+      'OPENAI_API_KEY', 'GEMINI_API_KEY', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID',
+      'AZURE_SPEECH_KEY'
+    ];
+    const savedEnv = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+
+    // Scripted answers keyed by prompt name. The last answer for a name repeats,
+    // and an unscripted prompt fails loudly instead of returning undefined.
+    const realPrompt = inquirer.prompt;
+    const asked = [];
+    const drive = (script) => {
+      const queues = {};
+      for (const [name, value] of Object.entries(script)) {
+        queues[name] = Array.isArray(value) ? [...value] : [value];
+      }
+      inquirer.prompt = async (questions) => {
+        const list = Array.isArray(questions) ? questions : [questions];
+        const answers = {};
+        for (const question of list) {
+          asked.push(question);
+          const queue = queues[question.name];
+          if (!queue || !queue.length) {
+            throw new Error(`Unscripted wizard prompt: "${question.name}" (${question.message})`);
+          }
+          answers[question.name] = queue.length > 1 ? queue.shift() : queue[0];
+        }
+        return answers;
+      };
+    };
+
+    // Hand-tuned values no wizard prompts for — these are what must survive
+    const tuned = () => ({
+      backend: 'sdwebui',
+      baseURL: 'http://127.0.0.1:7860',
+      model: 'hand-picked.safetensors',
+      width: 1024,
+      height: 576,
+      steps: 42,
+      cfgScale: 4.5,
+      negativePrompt: 'watermark',
+      sampler: 'Euler a',
+      workflowPath: '/tmp/my-workflow.json'
+    });
+    const dead = 'http://127.0.0.1:9'; // the discard port: nothing is listening
+
+    try {
+      // ── Capability summaries must credit local media ─────────────────────
+      const walkthrough = new SetupWalkthrough();
+      const none = walkthrough.mediaCapabilities({});
+      if (none.hasImages || none.hasTTS) {
+        throw new Error('With nothing configured, neither media capability may report available');
+      }
+      const local = walkthrough.mediaCapabilities({
+        localMedia: {
+          image: { backend: 'sdwebui', baseURL: 'http://127.0.0.1:7860' },
+          tts: { baseURL: 'http://127.0.0.1:8000/v1' }
+        }
+      });
+      if (!local.hasImages || !local.hasTTS) {
+        throw new Error('A local image/voice server must satisfy the walkthrough capability summary');
+      }
+
+      process.env.LOCAL_IMAGE_BACKEND = 'sdwebui';
+      process.env.LOCAL_IMAGE_BASE_URL = 'http://127.0.0.1:7860';
+      process.env.LOCAL_TTS_BASE_URL = 'http://127.0.0.1:8000/v1';
+      const fromEnv = walkthrough.mediaCapabilities({});
+      if (!fromEnv.hasImages || !fromEnv.hasTTS) {
+        throw new Error('LOCAL_IMAGE_* / LOCAL_TTS_* configuration must satisfy the summary too');
+      }
+      for (const key of ['LOCAL_IMAGE_BACKEND', 'LOCAL_IMAGE_BASE_URL', 'LOCAL_TTS_BASE_URL']) {
+        delete process.env[key];
+      }
+
+      const agent = new YouTubeAutomationAgent();
+      agent.credentials = {
+        credentials: {
+          localMedia: {
+            image: { backend: 'comfyui', baseURL: 'http://127.0.0.1:8188', model: 'sdxl.safetensors' },
+            tts: { baseURL: 'http://127.0.0.1:8000/v1' }
+          }
+        },
+        tokens: {},
+        hasAITextProvider: () => true
+      };
+      const summary = await agent.logCapabilitySummary();
+      if (!summary.hasImages) throw new Error('The startup summary must credit a local image backend');
+      if (!summary.hasTTS) throw new Error('The startup summary must credit a local voice server');
+
+      // ── The guided walkthrough: merge, save-after-failed-probe, removal ──
+      const guided = new SetupWalkthrough();
+      let saves = 0;
+      guided.cm.saveCredentials = async () => { saves++; };
+      guided.cm.credentials = {
+        localMedia: {
+          image: tuned(),
+          tts: { baseURL: 'http://127.0.0.1:8000/v1', model: 'tts-1', voice: 'alloy' }
+        }
+      };
+      drive({
+        wanted: true,
+        backendId: 'sdwebui',
+        baseURL: dead,
+        proceed: true,   // a probe is discovery: it may be overridden explicitly
+        wantsTTS: false,
+        removeTTS: true  // and "no" must be able to retire a stored server
+      });
+      await guided.stepLocalMedia();
+
+      const merged = guided.cm.credentials.localMedia.image;
+      if (merged.baseURL !== dead) throw new Error('The walkthrough did not save the new image base URL');
+      if (!saves) throw new Error('The walkthrough did not persist its changes');
+      for (const [key, expected] of Object.entries(tuned())) {
+        if (key === 'baseURL') continue;
+        if (merged[key] !== expected) {
+          throw new Error(`The walkthrough discarded localMedia.image.${key}: ${merged[key]} !== ${expected}`);
+        }
+      }
+      if (guided.cm.credentials.localMedia.tts) {
+        throw new Error('Answering "no" to a voice server must be able to remove the stored one');
+      }
+
+      // ── The walkthrough's ComfyUI checkpoint prompt must reject empty input ──
+      asked.length = 0;
+      const comfy = new SetupWalkthrough();
+      comfy.cm.saveCredentials = async () => {};
+      comfy.cm.credentials = { localMedia: { image: tuned() } };
+      drive({
+        wanted: true,
+        backendId: 'comfyui',
+        baseURL: dead,
+        proceed: true,
+        model: 'chosen.safetensors',
+        workflowPath: '',
+        wantsTTS: false
+      });
+      await comfy.stepLocalMedia();
+
+      const checkpointPrompt = asked.find(question => question.name === 'model' && question.type === 'input');
+      if (!checkpointPrompt || typeof checkpointPrompt.validate !== 'function') {
+        throw new Error('The ComfyUI checkpoint prompt must validate its input');
+      }
+      if (checkpointPrompt.validate('   ') === true || checkpointPrompt.validate('sdxl') !== true) {
+        throw new Error('The ComfyUI checkpoint prompt must reject an empty checkpoint name');
+      }
+      const comfyImage = comfy.cm.credentials.localMedia.image;
+      if (comfyImage.backend !== 'comfyui' || comfyImage.model !== 'chosen.safetensors') {
+        throw new Error('The walkthrough did not apply the newly chosen ComfyUI checkpoint');
+      }
+      if (comfyImage.steps !== 42 || comfyImage.sampler !== 'Euler a') {
+        throw new Error('Switching backends must not revert hand-tuned image settings');
+      }
+
+      // A voice server that never implements GET /v1/models must still be
+      // configurable: generation only needs POST /audio/speech
+      const voiceOnly = new SetupWalkthrough();
+      voiceOnly.cm.saveCredentials = async () => {};
+      voiceOnly.cm.credentials = {};
+      drive({
+        wanted: true,
+        backendId: null,
+        wantsTTS: true,
+        baseURL: dead,
+        proceed: true,
+        model: 'kokoro',
+        voice: 'af_sky'
+      });
+      await voiceOnly.stepLocalMedia();
+      const savedVoice = (voiceOnly.cm.credentials.localMedia || {}).tts;
+      if (!savedVoice || savedVoice.baseURL !== dead || savedVoice.model !== 'kokoro') {
+        throw new Error('A voice server whose probe failed must still be saveable after an explicit confirm');
+      }
+
+      const retired = new SetupWalkthrough();
+      retired.cm.saveCredentials = async () => {};
+      retired.cm.credentials = { localMedia: { image: tuned() } };
+      drive({ wanted: false, remove: true });
+      await retired.stepLocalMedia();
+      if (retired.cm.credentials.localMedia) {
+        throw new Error('Answering "no" must be able to remove the stored local media configuration');
+      }
+
+      // ── The classic wizard: refuse an unreachable text server ────────────
+      const cm = new CredentialManager();
+      cm.credentials = {};
+      let cmSaves = 0;
+      cm.saveCredentials = async () => { cmSaves++; };
+      // "model" is scripted only so that a regression which walks past the failed
+      // probe reaches the save and trips the assertions below
+      drive({ baseURL: dead, apiKey: '', retry: false, model: 'llama3.3' });
+      await cm.setupLocalTextCredentials('ollama');
+      if (cm.credentials.aiProvider) {
+        throw new Error('A local text server that failed its probe must not be saved');
+      }
+      if (cmSaves !== 0) throw new Error('A refused local text probe must not write credentials');
+
+      // ── The classic wizard: merge image settings, including workflowPath ──
+      const cmMedia = new CredentialManager();
+      cmMedia.saveCredentials = async () => {};
+      cmMedia.credentials = {
+        localMedia: { image: { ...tuned(), backend: 'comfyui', baseURL: 'http://127.0.0.1:8188' } }
+      };
+      drive({ configure: true, backendId: 'sdwebui', baseURL: dead, configureTTS: false });
+      await cmMedia.setupLocalMediaCredentials();
+
+      const cmImage = cmMedia.credentials.localMedia.image;
+      if (cmImage.workflowPath !== '/tmp/my-workflow.json') {
+        throw new Error('The classic wizard dropped a custom ComfyUI workflow path');
+      }
+      if (cmImage.steps !== 42 || cmImage.negativePrompt !== 'watermark' || cmImage.sampler !== 'Euler a') {
+        throw new Error('The classic wizard discarded hand-tuned image settings');
+      }
+      if (cmImage.backend !== 'sdwebui' || cmImage.baseURL !== dead) {
+        throw new Error('The classic wizard did not apply the newly chosen backend');
+      }
+
+      const cmRemove = new CredentialManager();
+      cmRemove.saveCredentials = async () => {};
+      cmRemove.credentials = { localMedia: { tts: { baseURL: 'http://127.0.0.1:8000/v1' } } };
+      drive({ configure: false, remove: true });
+      await cmRemove.setupLocalMediaCredentials();
+      if (cmRemove.credentials.localMedia) {
+        throw new Error('The classic wizard must be able to remove a stored local media configuration');
+      }
+    } finally {
+      inquirer.prompt = realPrompt;
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
+
+    this.logger.info('Local media setup surfaces test completed successfully');
   }
 
   async testLogger() {

@@ -181,12 +181,22 @@ reverse) is a supported setup. When a local backend is configured it is tried
 first; if it fails, the agent falls back to whatever cloud providers you have
 configured.
 
+**Where each setting is read from:** for **text**, `config/credentials.json` wins
+over `.env`, so an `aiProvider` block saved by a wizard beats `LOCAL_AI_BASE_URL`.
+For **images and narration** there is no such contest inside a capability —
+credentials win over `.env` there too — but a local media server configured in
+*either* place takes precedence over a cloud key. So `LOCAL_IMAGE_BASE_URL` in
+`.env` beats an OpenAI key in `credentials.json`, while `aiProvider` in
+`credentials.json` beats `LOCAL_AI_BASE_URL` in `.env`.
+
 **Bringing your own ComfyUI workflow:** export it with *Save (API Format)*, paste
 the tokens `__PROMPT__`, `__NEGATIVE__`, `__WIDTH__`, `__HEIGHT__`, `__SEED__`,
 and `__CKPT__` into the fields you want the agent to drive, and point
 `COMFYUI_WORKFLOW_PATH` at the file. Tokens the agent does not find are simply
-left alone. The bundled default workflow does not read the `steps` or `cfgScale`
-settings — those only apply to Stable Diffusion WebUI.
+left alone. The bundled default workflow does not read the `steps`, `cfgScale`, or
+`sampler` settings — those only apply to Stable Diffusion WebUI, and the
+OpenAI-compatible images endpoint ignores `negativePrompt` as well. `.env.example`
+notes which backend each `LOCAL_IMAGE_*` knob affects.
 
 Local generation is slower than cloud. A ComfyUI job has a 300-second default
 timeout, adjustable with `LOCAL_IMAGE_TIMEOUT_MS`.
