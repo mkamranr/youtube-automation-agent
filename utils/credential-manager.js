@@ -507,11 +507,19 @@ class CredentialManager {
   }
   // Validation methods
   hasAITextProvider() {
-    if (this.credentials.openai?.apiKey || this.credentials.gemini?.apiKey || this.credentials.aiProvider?.apiKey) {
+    const aiProvider = this.credentials.aiProvider;
+
+    // Local servers are identified by their base URL — there is no key to check
+    if (aiProvider?.provider && PROVIDERS[aiProvider.provider]?.local && aiProvider.baseURL) {
       return true;
     }
 
-    // Environment-variable based configuration (see utils/ai-text-service.js)
+    if (this.credentials.openai?.apiKey || this.credentials.gemini?.apiKey || aiProvider?.apiKey) {
+      return true;
+    }
+
+    // Environment-variable based configuration (see utils/ai-text-service.js).
+    // The local presets' envKey is LOCAL_AI_BASE_URL, so this covers them too.
     const envKeys = [...Object.values(PROVIDERS).map(p => p.envKey), 'GEMINI_API_KEY'];
     return envKeys.some(key => process.env[key]);
   }
@@ -524,7 +532,7 @@ class CredentialManager {
     }
 
     if (!this.hasAITextProvider()) {
-      missing.push('an AI provider (OpenAI, Gemini, OpenRouter, Kimi, MiMo, or GLM)');
+      missing.push('an AI provider (OpenAI, Gemini, OpenRouter, Kimi, MiMo, GLM, or a local model server)');
     }
 
     return missing;

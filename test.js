@@ -765,7 +765,10 @@ class SystemTest {
     const manager = new CredentialManager();
 
     // Isolate the test from any API keys set in the environment
-    const envKeys = [...Object.values(PROVIDERS).map(p => p.envKey), 'GEMINI_API_KEY'];
+    const envKeys = [
+      ...Object.values(PROVIDERS).map(p => p.envKey),
+      'LOCAL_AI_MODEL', 'LOCAL_AI_API_KEY', 'GEMINI_API_KEY'
+    ];
     const savedEnv = {};
     for (const key of envKeys) {
       savedEnv[key] = process.env[key];
@@ -781,6 +784,21 @@ class SystemTest {
       manager.credentials = { youtube: { client_id: 'x' }, aiProvider: { provider: 'openrouter', apiKey: 'sk-or-test' } };
       if (manager.getMissingCredentials().length !== 0) {
         throw new Error('OpenRouter configuration was incorrectly reported as missing credentials');
+      }
+
+      // A local server is configured by URL and needs no API key at all
+      manager.credentials = {
+        youtube: { client_id: 'x' },
+        aiProvider: { provider: 'ollama', baseURL: 'http://localhost:11434/v1', model: 'llama3.3' }
+      };
+      if (manager.getMissingCredentials().length !== 0) {
+        throw new Error('A key-less local provider was incorrectly reported as missing credentials');
+      }
+
+      // ...but a local provider with no base URL is genuinely unconfigured
+      manager.credentials = { youtube: { client_id: 'x' }, aiProvider: { provider: 'custom' } };
+      if (manager.getMissingCredentials().length !== 1) {
+        throw new Error('A local provider without a base URL must count as missing');
       }
 
       manager.credentials = { youtube: { client_id: 'x' } };
