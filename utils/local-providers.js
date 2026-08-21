@@ -26,24 +26,31 @@ const LOCAL_TEXT_RUNTIMES = {
   }
 };
 
+// Each backend expects a differently shaped base URL, so the "that path is
+// missing" advice has to be per-backend rather than one /v1 hint for everyone.
+const OPENAI_PATH_HINT = 'OpenAI-compatible servers usually end in /v1.';
+
 const LOCAL_IMAGE_BACKENDS = {
   sdwebui: {
     label: 'Stable Diffusion WebUI (Automatic1111 / Forge / reForge)',
     defaultBaseURL: 'http://127.0.0.1:7860',
     setupUrl: 'https://github.com/AUTOMATIC1111/stable-diffusion-webui',
-    docs: 'Launch the WebUI with --api so /sdapi/v1/txt2img is reachable'
+    docs: 'Launch the WebUI with --api so /sdapi/v1/txt2img is reachable',
+    urlHint: 'Use a bare host and port with no /v1, and launch the WebUI with --api.'
   },
   comfyui: {
     label: 'ComfyUI — node-graph workflows',
     defaultBaseURL: 'http://127.0.0.1:8188',
     setupUrl: 'https://github.com/comfyanonymous/ComfyUI',
-    docs: 'Start ComfyUI; the agent submits a bundled txt2img workflow'
+    docs: 'Start ComfyUI; the agent submits a bundled txt2img workflow',
+    urlHint: 'ComfyUI takes a bare host and port — it must NOT end in /v1.'
   },
   'openai-compat': {
     label: 'OpenAI-compatible images endpoint (LocalAI, openedai-images)',
     defaultBaseURL: 'http://127.0.0.1:8080/v1',
     setupUrl: 'https://localai.io',
-    docs: 'Any server exposing POST /v1/images/generations'
+    docs: 'Any server exposing POST /v1/images/generations',
+    urlHint: OPENAI_PATH_HINT
   }
 };
 
@@ -59,7 +66,9 @@ const DEFAULT_SD_SAMPLER = 'DPM++ 2M';
 const DEFAULT_JOB_TIMEOUT_MS = 300000;
 const COMFY_TOKENS = ['__PROMPT__', '__NEGATIVE__', '__WIDTH__', '__HEIGHT__', '__SEED__', '__CKPT__'];
 const COMFY_POLL_INTERVAL_MS = 1500;
-const COMFY_TOKEN_PATTERN = /__(?:PROMPT|NEGATIVE|WIDTH|HEIGHT|SEED|CKPT)__/g;
+// Derived from the list above so the two can never drift apart: adding a token
+// in one place only would otherwise give silent partial substitution.
+const COMFY_TOKEN_PATTERN = new RegExp(COMFY_TOKENS.join('|'), 'g');
 
 function normalizeBaseURL(baseURL) {
   if (typeof baseURL !== 'string') return null;
@@ -80,7 +89,7 @@ function isValidBaseURL(baseURL) {
 
 // Local setups fail in a handful of predictable ways. Name the likely cause
 // instead of surfacing a raw socket error to someone following a wizard.
-function describeProbeError(error, target = 'the local server') {
+function describeProbeError(error, target = 'the local server', pathHint = '') {
   const code = error && (error.code || (error.cause && error.cause.code));
   const status = error && error.response && error.response.status;
   const message = (error && error.message) || '';
@@ -95,7 +104,8 @@ function describeProbeError(error, target = 'the local server') {
     return `${target} did not respond in time. It may still be loading a model.`;
   }
   if (status === 404) {
-    return 'The server answered, but that API path is missing. Check the base URL — text servers usually end in /v1.';
+    const base = `The server answered, but that API path is missing. Check the base URL matches what ${target} expects.`;
+    return pathHint ? `${base} ${pathHint}` : base;
   }
   if (status === 401 || status === 403) {
     return 'The server rejected the request as unauthorized. Supply an API token if yours requires one.';
@@ -117,7 +127,7 @@ async function probeOpenAIModels(baseURL, apiKey, http, target) {
     const response = await http.get(`${normalized}/models`, { headers, timeout: PROBE_TIMEOUT_MS });
     return { ok: true, models: listOpenAIModelIds(response.data), error: null };
   } catch (error) {
-    return { ok: false, models: [], error: describeProbeError(error, target) };
+    return { ok: false, models: [], error: describeProbeError(error, target, OPENAI_PATH_HINT) };
   }
 }
 
@@ -156,7 +166,7 @@ async function probeLocalImage(backend, baseURL, http = axios) {
     const response = await http.get(`${normalized}/models`, { timeout: PROBE_TIMEOUT_MS });
     return { ok: true, models: listOpenAIModelIds(response.data), error: null };
   } catch (error) {
-    return { ok: false, models: [], error: describeProbeError(error, preset.label) };
+    return { ok: false, models: [], error: describeProbeError(error, preset.label, preset.urlHint) };
   }
 }
 
@@ -193,10 +203,25 @@ function resolveLocalImageConfig(credentials = {}) {
     steps: toPositiveInt(configured.steps ?? process.env.LOCAL_IMAGE_STEPS, DEFAULT_IMAGE_STEPS),
     cfgScale: toPositiveNumber(configured.cfgScale ?? process.env.LOCAL_IMAGE_CFG_SCALE, DEFAULT_IMAGE_CFG_SCALE),
     negativePrompt: configured.negativePrompt ?? process.env.LOCAL_IMAGE_NEGATIVE_PROMPT ?? '',
-    sampler: configured.sampler || DEFAULT_SD_SAMPLER,
+    sampler: configured.sampler || process.env.LOCAL_IMAGE_SAMPLER || DEFAULT_SD_SAMPLER,
     workflowPath: configured.workflowPath || process.env.COMFYUI_WORKFLOW_PATH || null,
     timeoutMs: toPositiveInt(process.env.LOCAL_IMAGE_TIMEOUT_MS, DEFAULT_JOB_TIMEOUT_MS)
   };
+}
+
+// Generation-time transport failures deserve the same plain-language treatment
+// the setup probes get, instead of a raw socket error mid-render. describeProbeError
+// falls through to error.message, so an adapter's own polished message (a job
+// timeout, "returned no image data", ...) is rethrown untouched.
+function rethrowDescribed(error, target, pathHint) {
+  const described = describeProbeError(error, target, pathHint);
+  if (!error || described === error.message) throw error;
+
+  const translated = new Error(described);
+  translated.cause = error;
+  if (error.code) translated.code = error.code;
+  if (error.response) translated.response = error.response;
+  throw translated;
 }
 
 async function writeBase64Image(encoded, outputPath) {
@@ -343,17 +368,26 @@ async function generateComfyUIImage(config, prompt, outputPath, http) {
 
   const deadline = Date.now() + config.timeoutMs;
   let outputs = null;
+  let pollError = null;
   while (Date.now() < deadline) {
-    const history = await http.get(`${config.baseURL}/history/${promptId}`, { timeout: 15000 });
-    const entry = history.data && history.data[promptId];
-    if (entry && entry.outputs) {
-      outputs = entry.outputs;
-      break;
+    try {
+      const history = await http.get(`${config.baseURL}/history/${promptId}`, { timeout: 15000 });
+      const entry = history.data && history.data[promptId];
+      if (entry && entry.outputs) {
+        outputs = entry.outputs;
+        break;
+      }
+      pollError = null;
+    } catch (error) {
+      // A dropped connection or a restart mid-render must not throw the job
+      // away: keep polling until the existing deadline, then report the cause.
+      pollError = error;
     }
     await delay(COMFY_POLL_INTERVAL_MS);
   }
 
   if (!outputs) {
+    if (pollError) throw pollError;
     throw new Error(`ComfyUI did not finish within ${Math.round(config.timeoutMs / 1000)}s`);
   }
 
@@ -369,15 +403,20 @@ async function generateComfyUIImage(config, prompt, outputPath, http) {
 async function generateLocalImage(config, prompt, outputPath, http = axios) {
   if (!config || !config.baseURL) throw new Error('No local image backend is configured');
 
-  switch (config.backend) {
-    case 'sdwebui':
-      return generateSDWebUIImage(config, prompt, outputPath, http);
-    case 'comfyui':
-      return generateComfyUIImage(config, prompt, outputPath, http);
-    case 'openai-compat':
-      return generateOpenAICompatImage(config, prompt, outputPath, http);
-    default:
-      throw new Error(`Unknown local image backend "${config.backend}"`);
+  const preset = LOCAL_IMAGE_BACKENDS[config.backend];
+  if (!preset) throw new Error(`Unknown local image backend "${config.backend}"`);
+
+  try {
+    switch (config.backend) {
+      case 'sdwebui':
+        return await generateSDWebUIImage(config, prompt, outputPath, http);
+      case 'comfyui':
+        return await generateComfyUIImage(config, prompt, outputPath, http);
+      default:
+        return await generateOpenAICompatImage(config, prompt, outputPath, http);
+    }
+  } catch (error) {
+    return rethrowDescribed(error, preset.label, preset.urlHint);
   }
 }
 
@@ -400,20 +439,24 @@ function resolveLocalTTSConfig(credentials = {}) {
 async function generateLocalTTS(config, text, outputPath, http = axios) {
   if (!config || !config.baseURL) throw new Error('No local narration server is configured');
 
-  const response = await http.post(
-    `${config.baseURL}/audio/speech`,
-    { model: config.model, input: text, voice: config.voice, response_format: 'mp3' },
-    { responseType: 'arraybuffer', timeout: LOCAL_TTS_TIMEOUT_MS }
-  );
+  try {
+    const response = await http.post(
+      `${config.baseURL}/audio/speech`,
+      { model: config.model, input: text, voice: config.voice, response_format: 'mp3' },
+      { responseType: 'arraybuffer', timeout: LOCAL_TTS_TIMEOUT_MS }
+    );
 
-  // These servers return a real container, so unlike the Gemini PCM path there
-  // is nothing to transcode.
-  const buffer = Buffer.from(response.data);
-  if (!buffer.length) throw new Error('The local narration server returned empty audio');
+    // These servers return a real container, so unlike the Gemini PCM path there
+    // is nothing to transcode.
+    const buffer = Buffer.from(response.data);
+    if (!buffer.length) throw new Error('The local narration server returned empty audio');
 
-  await fs.mkdir(path.dirname(outputPath), { recursive: true });
-  await fs.writeFile(outputPath, buffer);
-  return outputPath;
+    await fs.mkdir(path.dirname(outputPath), { recursive: true });
+    await fs.writeFile(outputPath, buffer);
+    return outputPath;
+  } catch (error) {
+    return rethrowDescribed(error, 'the local narration server', OPENAI_PATH_HINT);
+  }
 }
 
 module.exports = {
@@ -430,7 +473,6 @@ module.exports = {
   generateLocalImage,
   resolveLocalTTSConfig,
   generateLocalTTS,
-  writeBase64Image,
   COMFY_TOKENS,
   patchComfyWorkflow,
   workflowUsesTokens

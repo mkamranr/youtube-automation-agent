@@ -82,6 +82,9 @@ class AIVideoGenerator {
         try {
           return await generateLocalTTS(this.localTTS, text, outputPath, this.http);
         } catch (error) {
+          // Preserve the real cause when local is the only narration provider —
+          // simulating here would hand the pipeline an .mp3 that was never written
+          if (!this.hasCloudNarrationProvider()) throw error;
           this.logger.warn(`Local narration failed (${error.message}); trying the remaining providers`);
         }
       }
@@ -107,6 +110,12 @@ class AIVideoGenerator {
       this.logger.error('TTS generation failed:', error);
       throw error;
     }
+  }
+
+  // The providers generateTTSAudio can actually reach after the local server:
+  // Azure is configured but has no narration path here, so it does not count.
+  hasCloudNarrationProvider() {
+    return Boolean((this.elevenLabsApiKey && this.elevenLabsVoiceId) || this.openai || this.gemini);
   }
 
   async generateElevenLabsTTS(text, outputPath) {
@@ -762,7 +771,7 @@ class AIVideoGenerator {
     this.logger.info('Generating custom thumbnail...');
 
     try {
-      if (!this.openai && !this.gemini) {
+      if (!this.openai && !this.gemini && !this.localImage) {
         return await this.simulateThumbnailGeneration(script, style);
       }
 
