@@ -8,6 +8,14 @@ Research topics → write scripts → generate narration and visuals → assembl
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node.js 18+](https://img.shields.io/badge/node-18%2B-43853d.svg)](package.json)
 
+> **This is a fork** of the original project at
+> [darkzOGx/youtube-automation-agent](https://github.com/darkzOGx/youtube-automation-agent).
+> The added work here is first-class support for locally hosted models — text,
+> images, and narration served from hardware you control. See
+> [Using locally hosted models](#using-locally-hosted-models) for setup, and
+> [docs/local-models-implementation-report.md](docs/local-models-implementation-report.md)
+> for what changed and how it deviates from upstream.
+
 ## What's new in version 2.6.0
 
 Version 2.6 turns the agent into a safer, self-improving channel operator:
@@ -198,8 +206,45 @@ left alone. The bundled default workflow does not read the `steps`, `cfgScale`, 
 OpenAI-compatible images endpoint ignores `negativePrompt` as well. `.env.example`
 notes which backend each `LOCAL_IMAGE_*` knob affects.
 
-Local generation is slower than cloud. A ComfyUI job has a 300-second default
-timeout, adjustable with `LOCAL_IMAGE_TIMEOUT_MS`.
+#### Deploying alongside your model servers
+
+Local model support adds **no npm dependencies and no new services**, so nothing
+about deployment changes: `npm install`, `npm run walkthrough`, `npm start`, and
+the `ecosystem.config.js` that `npm run setup` writes for PM2 all work exactly as
+they did before. What is new is that you now run model servers next to the agent.
+
+The agent only ever connects to servers **you** already run — it never installs,
+launches, or manages them, and it does not start one for you on demand. Start
+each server yourself, then point the agent at it:
+
+| Server | Start it with | Default the agent expects |
+| --- | --- | --- |
+| Ollama | `ollama serve` | `http://localhost:11434/v1` |
+| LM Studio | its **Local Server** tab, or `lms server start` | `http://localhost:1234/v1` |
+| Stable Diffusion WebUI | `./webui.sh --api` — the `--api` flag is required | `http://127.0.0.1:7860` |
+| ComfyUI | `python main.py` | `http://127.0.0.1:8188` |
+| OpenAI-compatible images (LocalAI, openedai-images) | per that project's docs | `http://127.0.0.1:8080/v1` |
+| OpenAI-compatible voice (openedai-speech, Kokoro-FastAPI) | per that project's docs | `http://127.0.0.1:8000/v1` |
+
+Any other URL works too — these are only the values the wizards offer as
+defaults.
+
+**The servers must be reachable from wherever the agent process runs**, which is
+not necessarily your desk. In Docker or on a remote host, `localhost` resolves to
+*that* container or machine, not to your workstation, so you need the real host
+or IP — `http://host.docker.internal:11434/v1` from Docker Desktop, or the LAN
+address of the box holding the GPU. Make sure the model server is listening on
+more than loopback in that case.
+
+**What to expect at runtime.** Local image generation is far slower than a cloud
+API — seconds to minutes per image, depending on your GPU, step count, and
+resolution. A local image job times out after 300 seconds by default, adjustable
+with `LOCAL_IMAGE_TIMEOUT_MS`; a busy ComfyUI queue is the usual reason to raise
+it. Generation is already serialised by `MAX_CONCURRENT_JOBS` (default `1`), so
+the agent will not put two jobs on one GPU at once unless you raise it. If a
+local server is unreachable and no cloud key covers that capability, the run
+still completes — see [placeholder `.info` output](#placeholder-info-output)
+for how to recognise what you get instead.
 
 ## Configuration
 
@@ -382,6 +427,30 @@ flowchart LR
 ```
 
 Each stage has graceful fallbacks. If a paid API key isn't configured, the system simulates that step so the rest of the pipeline still runs.
+
+### Placeholder `.info` output
+
+When no provider can actually produce a piece of media — no local server
+reachable and no cloud key covering that capability — the stage does not fail the
+run. It writes a small JSON file where the real asset would have gone and returns
+*that* path, always ending in `.info`:
+
+```
+data/audio/prod_1755792000000_narration.mp3.info
+data/assets/visual_sim_1755792000000_0.info
+uploads/thumbnails/thumbnail_sim_1755792000000.info
+```
+
+Each one holds a `message` such as `"AI TTS audio would be generated here"`, a
+snippet of the prompt or script, and a timestamp. **A returned path ending in
+`.info` is a placeholder, not a video, audio, or thumbnail asset** — the
+assembled video will be silent, or its visuals will be generated gradients. The
+file extension is the tell; there is no other signal in the pipeline output.
+
+The Production Readiness gate rejects a `.info` narration result as a blocking
+failure for exactly this reason, so run **Run verified check** under *Production
+readiness* if you are unsure which of your configured providers actually
+answered.
 
 ## Extending
 
