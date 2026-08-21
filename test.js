@@ -2231,6 +2231,27 @@ class SystemTest {
         delete process.env[key];
       }
 
+      // Azure Speech has no branch in generateTTSAudio, so storing its key must
+      // not make the summary promise narration it would only simulate.
+      const azureCreds = walkthrough.mediaCapabilities({
+        azureSpeech: { subscriptionKey: 'azure-key', region: 'eastus' }
+      });
+      if (azureCreds.hasTTS) {
+        throw new Error('Azure Speech credentials alone must not satisfy the narration capability');
+      }
+      process.env.AZURE_SPEECH_KEY = 'azure-key';
+      const azureEnv = walkthrough.mediaCapabilities({});
+      if (azureEnv.hasTTS) {
+        throw new Error('AZURE_SPEECH_KEY alone must not satisfy the narration capability');
+      }
+      delete process.env.AZURE_SPEECH_KEY;
+
+      // A reachable narration provider still has to count.
+      const elevenLabs = walkthrough.mediaCapabilities({ elevenLabs: { apiKey: 'el-key' } });
+      if (!elevenLabs.hasTTS) {
+        throw new Error('An ElevenLabs key must still satisfy the narration capability');
+      }
+
       const agent = new YouTubeAutomationAgent();
       agent.credentials = {
         credentials: {

@@ -831,6 +831,11 @@ class SetupWalkthrough {
   // Locally hosted image and voice servers count towards the summary just as
   // cloud keys do. resolveLocal*Config reads credentials.localMedia and the
   // LOCAL_IMAGE_* / LOCAL_TTS_* env vars, so both configuration routes are seen.
+  //
+  // Only providers generateTTSAudio can actually reach count towards hasTTS.
+  // Azure Speech credentials can be stored but have no narration path in
+  // utils/ai-video-generator.js, so counting them would promise narration and
+  // then emit a silent video from simulateTTSGeneration.
   mediaCapabilities(creds = {}) {
     const hasGemini = Boolean(creds.gemini?.apiKey || process.env.GEMINI_API_KEY);
     const hasOpenAI = Boolean(creds.openai?.apiKey || process.env.OPENAI_API_KEY);
@@ -840,7 +845,6 @@ class SetupWalkthrough {
       hasTTS: Boolean(
         hasOpenAI || hasGemini ||
         creds.elevenLabs?.apiKey || process.env.ELEVENLABS_API_KEY ||
-        creds.azureSpeech?.subscriptionKey || process.env.AZURE_SPEECH_KEY ||
         resolveLocalTTSConfig(creds)
       )
     };
