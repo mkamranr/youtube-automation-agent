@@ -33,6 +33,7 @@ class SystemTest {
       { name: 'Placeholder Scheduling Guard', test: () => this.testPlaceholderSchedulingGuard() },
       { name: 'FFmpeg Resolution', test: () => this.testFFmpegResolution() },
       { name: 'Gemini Media Provider Selection', test: () => this.testGeminiMediaProvider() },
+      { name: 'Local Provider Registry', test: () => this.testLocalProviderRegistry() },
       { name: 'Slideshow Renderer', test: () => this.testSlideshowRenderer() },
       { name: 'Evergreen Template Topics', test: () => this.testEvergreenTopics() },
       { name: 'Walkthrough Module', test: () => this.testWalkthroughModule() },
@@ -1126,6 +1127,117 @@ class SystemTest {
     }
 
     this.logger.info('Walkthrough module test completed successfully');
+  }
+
+  async testLocalProviderRegistry() {
+    const {
+      LOCAL_TEXT_RUNTIMES,
+      LOCAL_IMAGE_BACKENDS,
+      normalizeBaseURL,
+      isValidBaseURL,
+      describeProbeError,
+      probeLocalText,
+      probeLocalImage,
+      probeLocalTTS
+    } = require('./utils/local-providers');
+
+    // Registries must be complete — the wizards render straight from them
+    for (const [id, runtime] of Object.entries(LOCAL_TEXT_RUNTIMES)) {
+      for (const field of ['label', 'setupUrl', 'docs']) {
+        if (!runtime[field]) throw new Error(`Local text runtime "${id}" is missing "${field}"`);
+      }
+    }
+    if (!LOCAL_TEXT_RUNTIMES.ollama.defaultBaseURL.includes('11434')) {
+      throw new Error('Ollama preset must default to port 11434');
+    }
+    if (!LOCAL_TEXT_RUNTIMES.lmstudio.defaultBaseURL.includes('1234')) {
+      throw new Error('LM Studio preset must default to port 1234');
+    }
+    if (LOCAL_TEXT_RUNTIMES.custom.defaultBaseURL !== null) {
+      throw new Error('The custom runtime must not presume a base URL');
+    }
+    for (const id of ['sdwebui', 'comfyui', 'openai-compat']) {
+      if (!LOCAL_IMAGE_BACKENDS[id]) throw new Error(`Image backend "${id}" is missing from the registry`);
+    }
+
+    // URL handling
+    if (normalizeBaseURL('http://localhost:11434/v1/') !== 'http://localhost:11434/v1') {
+      throw new Error('normalizeBaseURL must strip trailing slashes');
+    }
+    if (normalizeBaseURL('   ') !== null) throw new Error('Blank base URLs must normalize to null');
+    if (isValidBaseURL('not a url') || isValidBaseURL('ftp://host/x')) {
+      throw new Error('isValidBaseURL must reject non-http(s) input');
+    }
+    if (!isValidBaseURL('http://127.0.0.1:7860')) throw new Error('A plain http URL must validate');
+
+    // Error messages must be actionable, not raw stack text
+    const refused = describeProbeError({ code: 'ECONNREFUSED' }, 'Ollama');
+    if (!/Ollama/.test(refused) || !/listening/i.test(refused)) {
+      throw new Error('ECONNREFUSED must produce an actionable message naming the target');
+    }
+    if (!/base URL/i.test(describeProbeError({ response: { status: 404 } }, 'the server'))) {
+      throw new Error('A 404 must hint at the base URL');
+    }
+    const slow = describeProbeError({ code: 'ETIMEDOUT' }, 'ComfyUI');
+    if (!/respond in time/i.test(slow) || !/ComfyUI/.test(slow)) {
+      throw new Error('A timeout must explain that the server may still be loading a model');
+    }
+    if (!/unauthorized/i.test(describeProbeError({ response: { status: 401 } }, 'the server'))) {
+      throw new Error('A 401 must mention authorization');
+    }
+
+    // Probes parse each server's real response shape, through the injected client
+    const requested = [];
+    const textHttp = {
+      get: async (url, config) => {
+        requested.push({ url, config });
+        return { data: { data: [{ id: 'llama3.3:70b' }, { id: 'qwen3:8b' }] } };
+      }
+    };
+    const text = await probeLocalText('http://localhost:11434/v1/', 'tok', textHttp);
+    if (!text.ok || text.models.length !== 2 || text.models[0] !== 'llama3.3:70b') {
+      throw new Error('probeLocalText did not return the discovered models');
+    }
+    if (requested[0].url !== 'http://localhost:11434/v1/models') {
+      throw new Error(`probeLocalText requested the wrong path: ${requested[0].url}`);
+    }
+    if (requested[0].config.headers.Authorization !== 'Bearer tok') {
+      throw new Error('probeLocalText must send the optional bearer token');
+    }
+
+    const sdHttp = { get: async () => ({ data: [{ title: 'sd_xl_base_1.0.safetensors [abc]' }] }) };
+    const sd = await probeLocalImage('sdwebui', 'http://127.0.0.1:7860', sdHttp);
+    if (!sd.ok || sd.models[0] !== 'sd_xl_base_1.0.safetensors [abc]') {
+      throw new Error('probeLocalImage did not parse the SD WebUI model list');
+    }
+
+    const comfyHttp = {
+      get: async () => ({
+        data: { CheckpointLoaderSimple: { input: { required: { ckpt_name: [['sdxl.safetensors']] } } } }
+      })
+    };
+    const comfy = await probeLocalImage('comfyui', 'http://127.0.0.1:8188', comfyHttp);
+    if (!comfy.ok || comfy.models[0] !== 'sdxl.safetensors') {
+      throw new Error('probeLocalImage did not parse the ComfyUI checkpoint list');
+    }
+
+    const ttsHttp = { get: async () => ({ data: { data: [{ id: 'tts-1' }] } }) };
+    const tts = await probeLocalTTS('http://127.0.0.1:8000/v1', ttsHttp);
+    if (!tts.ok || tts.models[0] !== 'tts-1') {
+      throw new Error('probeLocalTTS did not return the discovered voices/models');
+    }
+
+    // A failed probe reports, never throws
+    const brokenHttp = { get: async () => { const e = new Error('nope'); e.code = 'ECONNREFUSED'; throw e; } };
+    const broken = await probeLocalText('http://localhost:9', '', brokenHttp);
+    if (broken.ok || !broken.error) throw new Error('A failed probe must return ok:false with an error message');
+
+    const missing = await probeLocalText('', '', textHttp);
+    if (missing.ok || !/base URL/i.test(missing.error)) {
+      throw new Error('An empty base URL must be reported as a missing base URL');
+    }
+
+    this.logger.info('Local provider registry test completed successfully');
   }
 
   async testLogger() {
