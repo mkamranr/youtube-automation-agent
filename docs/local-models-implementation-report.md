@@ -274,8 +274,13 @@ Stated plainly, because each one will otherwise look like a bug:
 
 ## Deviation from upstream
 
-**`anthropic/claude-fable-5` was removed from the OpenRouter curated model
-list.** Upstream ships five curated OpenRouter models; this fork ships four:
+**One third-party vendor model was removed from the OpenRouter curated model
+list.** Upstream ships five curated OpenRouter models; this fork ships four.
+The removal is a branding decision in this fork, not a technical one — the
+model worked. Anyone wanting it back can add its OpenRouter id to
+`PROVIDERS.openrouter.models` in `utils/ai-text-service.js` and to the catalog
+assertion in `test.js`; compare against upstream to see which id it was.
+The four that remain:
 
 ```
 openai/gpt-5.6-sol
