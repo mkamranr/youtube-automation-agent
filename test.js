@@ -34,6 +34,7 @@ class SystemTest {
       { name: 'FFmpeg Resolution', test: () => this.testFFmpegResolution() },
       { name: 'Gemini Media Provider Selection', test: () => this.testGeminiMediaProvider() },
       { name: 'Local Provider Registry', test: () => this.testLocalProviderRegistry() },
+      { name: 'Local Text Provider', test: () => this.testLocalTextProvider() },
       { name: 'Slideshow Renderer', test: () => this.testSlideshowRenderer() },
       { name: 'Evergreen Template Topics', test: () => this.testEvergreenTopics() },
       { name: 'Walkthrough Module', test: () => this.testWalkthroughModule() },
@@ -1110,6 +1111,9 @@ class SystemTest {
     }
 
     for (const id of Object.keys(PROVIDERS)) {
+      // Local runtimes discover their models by probing, and their wizard guide
+      // entries arrive with the walkthrough work; that task asserts they exist.
+      if (PROVIDERS[id].local) continue;
       if (JSON.stringify(AI_PROVIDER_GUIDE[id].models) !== JSON.stringify(PROVIDERS[id].models)) {
         throw new Error(`Walkthrough provider "${id}" models drifted from the runtime catalog`);
       }
@@ -1238,6 +1242,125 @@ class SystemTest {
     }
 
     this.logger.info('Local provider registry test completed successfully');
+  }
+
+  async testLocalTextProvider() {
+    const { AITextService, PROVIDERS } = require('./utils/ai-text-service');
+
+    for (const id of ['ollama', 'lmstudio', 'custom']) {
+      const preset = PROVIDERS[id];
+      if (!preset) throw new Error(`PROVIDERS is missing the local preset "${id}"`);
+      if (!preset.local) throw new Error(`Preset "${id}" must be flagged local`);
+      if (preset.envKey !== 'LOCAL_AI_BASE_URL') {
+        throw new Error(`Local preset "${id}" must signal itself through LOCAL_AI_BASE_URL`);
+      }
+      if (preset.tokenParam !== 'max_tokens') {
+        throw new Error(`Local preset "${id}" must send the legacy max_tokens spelling`);
+      }
+      if (JSON.stringify(preset.models) !== '[]') {
+        throw new Error(`Local preset "${id}" must not carry a static model list`);
+      }
+    }
+
+    const envKeys = [
+      ...Object.values(PROVIDERS).map(p => p.envKey),
+      'LOCAL_AI_MODEL', 'LOCAL_AI_API_KEY', 'GEMINI_API_KEY'
+    ];
+    const savedEnv = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+
+    try {
+      // Configured through credentials
+      const service = new AITextService({
+        aiProvider: { provider: 'ollama', baseURL: 'http://localhost:11434/v1/', model: 'llama3.3:70b' }
+      });
+      if (!service.isAvailable()) throw new Error('A local provider with a base URL must be available');
+      if (service.model !== 'llama3.3:70b') throw new Error('The selected local model was not applied');
+      if (String(service.baseURL) !== 'http://localhost:11434/v1') {
+        throw new Error(`Local base URL was not normalized: ${service.baseURL}`);
+      }
+      if (service.client.apiKey !== 'local') {
+        throw new Error('A keyless local server must receive the sentinel API key');
+      }
+
+      // Local servers ignore unknown fields rather than 400ing, so the legacy
+      // spelling must go out first or every generation silently truncates.
+      const calls = [];
+      service.client.chat.completions.create = async (params) => {
+        calls.push(params);
+        return { choices: [{ message: { content: 'local-ok' } }] };
+      };
+      const result = await service.generateText('hello', { maxTokens: 256 });
+      if (result !== 'local-ok') throw new Error('Local generation did not return content');
+      if (calls[0].max_tokens !== 256) throw new Error('Local providers must receive max_tokens');
+      if (calls[0].max_completion_tokens !== undefined) {
+        throw new Error('Local providers must not receive max_completion_tokens first');
+      }
+
+      // Falls back to the modern spelling if a local server rejects the legacy one
+      let attempt = 0;
+      service.client.chat.completions.create = async (params) => {
+        attempt++;
+        if (attempt === 1) {
+          const err = new Error("Unsupported parameter: 'max_tokens' is not supported with this model.");
+          err.status = 400;
+          throw err;
+        }
+        if (params.max_completion_tokens === undefined) {
+          throw new Error('Retry must use max_completion_tokens');
+        }
+        return { choices: [{ message: { content: 'retry-ok' } }] };
+      };
+      if (await service.generateText('hello') !== 'retry-ok') {
+        throw new Error('Local provider did not retry with the modern token parameter');
+      }
+
+      // A custom preset with no base URL anywhere must not come up configured
+      const unconfigured = new AITextService({ aiProvider: { provider: 'custom', model: 'x' } });
+      if (unconfigured.isAvailable()) {
+        throw new Error('A custom local provider without a base URL must not be available');
+      }
+
+      // Configured through the environment: resolves to the custom preset, since
+      // all three local presets share LOCAL_AI_BASE_URL
+      process.env.LOCAL_AI_BASE_URL = 'http://192.168.1.50:8000/v1';
+      process.env.LOCAL_AI_MODEL = 'mistral-small';
+      const fromEnv = new AITextService({});
+      if (!fromEnv.isAvailable()) throw new Error('LOCAL_AI_BASE_URL must configure a local provider');
+      if (fromEnv.model !== 'mistral-small') throw new Error('LOCAL_AI_MODEL was not applied');
+      if (fromEnv.providerName !== PROVIDERS.custom.name) {
+        throw new Error(`Env-based local config must resolve to the custom preset, got ${fromEnv.providerName}`);
+      }
+
+      // An explicit local server wins over a stray cloud key in the environment
+      process.env.OPENAI_API_KEY = 'sk-should-not-win';
+      const localFirst = new AITextService({});
+      if (localFirst.providerName !== PROVIDERS.custom.name) {
+        throw new Error('An explicitly configured local server must take precedence over cloud env keys');
+      }
+      delete process.env.OPENAI_API_KEY;
+
+      // Generating without a chosen model must explain itself, not fail deep in the SDK
+      delete process.env.LOCAL_AI_MODEL;
+      const noModel = new AITextService({});
+      let explained = false;
+      try {
+        await noModel.generateText('hello');
+      } catch (error) {
+        explained = /model/i.test(error.message);
+      }
+      if (!explained) throw new Error('A missing local model must produce a descriptive error');
+    } finally {
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
+
+    this.logger.info('Local text provider test completed successfully');
   }
 
   async testLogger() {

@@ -1,5 +1,10 @@
 const OpenAI = require('openai');
 const { Logger } = require('./logger');
+const {
+  LOCAL_TEXT_RUNTIMES,
+  DEFAULT_LOCAL_TEXT_API_KEY,
+  normalizeBaseURL
+} = require('./local-providers');
 
 const GEMINI_MODELS = [
   'gemini-3.7-flash',
@@ -44,6 +49,41 @@ const PROVIDERS = {
     models: ['glm-5.3', 'glm-5.2', 'glm-5.1'],
     envKey: 'GLM_API_KEY',
   },
+  ollama: {
+    name: 'Ollama (local)',
+    local: true,
+    baseURL: null,
+    defaultBaseURL: LOCAL_TEXT_RUNTIMES.ollama.defaultBaseURL,
+    defaultModel: null,
+    models: [],
+    envKey: 'LOCAL_AI_BASE_URL',
+    apiKeyEnvKey: 'LOCAL_AI_API_KEY',
+    // Ollama and llama.cpp ignore unknown request fields instead of returning a
+    // 400, so the retry-on-error path never fires — send the spelling they know.
+    tokenParam: 'max_tokens',
+  },
+  lmstudio: {
+    name: 'LM Studio (local)',
+    local: true,
+    baseURL: null,
+    defaultBaseURL: LOCAL_TEXT_RUNTIMES.lmstudio.defaultBaseURL,
+    defaultModel: null,
+    models: [],
+    envKey: 'LOCAL_AI_BASE_URL',
+    apiKeyEnvKey: 'LOCAL_AI_API_KEY',
+    tokenParam: 'max_tokens',
+  },
+  custom: {
+    name: 'Local model server',
+    local: true,
+    baseURL: null,
+    defaultBaseURL: LOCAL_TEXT_RUNTIMES.custom.defaultBaseURL,
+    defaultModel: null,
+    models: [],
+    envKey: 'LOCAL_AI_BASE_URL',
+    apiKeyEnvKey: 'LOCAL_AI_API_KEY',
+    tokenParam: 'max_tokens',
+  },
 };
 
 class AITextService {
@@ -53,6 +93,8 @@ class AITextService {
     this.gemini = null;
     this.model = null;
     this.providerName = null;
+    this.tokenParam = null;
+    this.baseURL = null;
 
     this._init(credentials);
   }
@@ -61,12 +103,41 @@ class AITextService {
     const provider = credentials.aiProvider?.provider;
     const apiKey = credentials.aiProvider?.apiKey;
     const model = credentials.aiProvider?.model;
+    const baseURL = credentials.aiProvider?.baseURL;
+
+    // A local provider is identified by its base URL, not by a key
+    if (provider && PROVIDERS[provider]?.local) {
+      const preset = PROVIDERS[provider];
+      const resolved = normalizeBaseURL(baseURL) || preset.defaultBaseURL;
+      if (resolved) {
+        return this._initOpenAICompatible(
+          preset,
+          apiKey || DEFAULT_LOCAL_TEXT_API_KEY,
+          model,
+          resolved
+        );
+      }
+    }
 
     if (provider && PROVIDERS[provider] && apiKey) {
       return this._initOpenAICompatible(PROVIDERS[provider], apiKey, model);
     }
 
+    // Local server configured by environment. All three local presets share
+    // LOCAL_AI_BASE_URL, so this resolves to `custom` rather than depending on
+    // object iteration order and mislabelling, say, LM Studio as Ollama.
+    const localEnvURL = normalizeBaseURL(process.env[PROVIDERS.custom.envKey]);
+    if (localEnvURL) {
+      return this._initOpenAICompatible(
+        PROVIDERS.custom,
+        process.env[PROVIDERS.custom.apiKeyEnvKey] || DEFAULT_LOCAL_TEXT_API_KEY,
+        process.env.LOCAL_AI_MODEL,
+        localEnvURL
+      );
+    }
+
     for (const [, preset] of Object.entries(PROVIDERS)) {
+      if (preset.local) continue;
       const key = process.env[preset.envKey];
       if (key) {
         return this._initOpenAICompatible(preset, key);
@@ -81,11 +152,14 @@ class AITextService {
     this.logger.warn('No AI text provider configured — text generation unavailable');
   }
 
-  _initOpenAICompatible(preset, apiKey, model) {
-    this.client = new OpenAI({ apiKey, baseURL: preset.baseURL });
+  _initOpenAICompatible(preset, apiKey, model, baseURL) {
+    const resolvedBaseURL = baseURL || preset.baseURL;
+    this.client = new OpenAI({ apiKey, baseURL: resolvedBaseURL });
     this.model = model || preset.defaultModel;
     this.providerName = preset.name;
-    this.logger.info(`${preset.name} initialized (model: ${this.model})`);
+    this.tokenParam = preset.tokenParam || 'max_completion_tokens';
+    this.baseURL = resolvedBaseURL;
+    this.logger.info(`${preset.name} initialized (model: ${this.model || 'server default'})`);
   }
 
   _initGemini(apiKey, model) {
@@ -126,23 +200,31 @@ class AITextService {
       throw new Error('No AI text provider configured');
     }
 
+    if (!model) {
+      throw new Error(
+        `${this.providerName} has no model selected. Pick one with: npm run walkthrough (or set LOCAL_AI_MODEL).`
+      );
+    }
+
     const params = {
       model,
       messages: [{ role: 'user', content: prompt }],
       temperature,
     };
 
+    // Cloud gpt-5.x models require max_completion_tokens; local runtimes only
+    // know max_tokens and ignore the modern spelling instead of erroring, which
+    // would silently truncate output. Each preset declares which to send first.
+    const primaryParam = this.tokenParam || 'max_completion_tokens';
+    const fallbackParam = primaryParam === 'max_tokens' ? 'max_completion_tokens' : 'max_tokens';
+
     try {
-      // Newer OpenAI models (gpt-5.x and later) reject the legacy max_tokens
-      // parameter with a 400 error and require max_completion_tokens instead.
       const response = await this.client.chat.completions.create({
         ...params,
-        max_completion_tokens: maxTokens,
+        [primaryParam]: maxTokens,
       });
       return this._extractContent(response);
     } catch (error) {
-      // Older models and some providers reject max_completion_tokens with a 400;
-      // retry the same request using the legacy max_tokens spelling.
       if (
         error &&
         error.status === 400 &&
@@ -150,7 +232,7 @@ class AITextService {
       ) {
         const response = await this.client.chat.completions.create({
           ...params,
-          max_tokens: maxTokens,
+          [fallbackParam]: maxTokens,
         });
         return this._extractContent(response);
       }
