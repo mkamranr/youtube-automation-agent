@@ -381,6 +381,41 @@ async function generateLocalImage(config, prompt, outputPath, http = axios) {
   }
 }
 
+const DEFAULT_LOCAL_TTS_MODEL = 'tts-1';
+const DEFAULT_LOCAL_TTS_VOICE = 'alloy';
+const LOCAL_TTS_TIMEOUT_MS = 120000;
+
+function resolveLocalTTSConfig(credentials = {}) {
+  const configured = (credentials.localMedia && credentials.localMedia.tts) || {};
+  const baseURL = normalizeBaseURL(configured.baseURL || process.env.LOCAL_TTS_BASE_URL);
+  if (!baseURL) return null;
+
+  return {
+    baseURL,
+    model: configured.model || process.env.LOCAL_TTS_MODEL || DEFAULT_LOCAL_TTS_MODEL,
+    voice: configured.voice || process.env.LOCAL_TTS_VOICE || DEFAULT_LOCAL_TTS_VOICE
+  };
+}
+
+async function generateLocalTTS(config, text, outputPath, http = axios) {
+  if (!config || !config.baseURL) throw new Error('No local narration server is configured');
+
+  const response = await http.post(
+    `${config.baseURL}/audio/speech`,
+    { model: config.model, input: text, voice: config.voice, response_format: 'mp3' },
+    { responseType: 'arraybuffer', timeout: LOCAL_TTS_TIMEOUT_MS }
+  );
+
+  // These servers return a real container, so unlike the Gemini PCM path there
+  // is nothing to transcode.
+  const buffer = Buffer.from(response.data);
+  if (!buffer.length) throw new Error('The local narration server returned empty audio');
+
+  await fs.mkdir(path.dirname(outputPath), { recursive: true });
+  await fs.writeFile(outputPath, buffer);
+  return outputPath;
+}
+
 module.exports = {
   LOCAL_TEXT_RUNTIMES,
   LOCAL_IMAGE_BACKENDS,
@@ -393,6 +428,8 @@ module.exports = {
   probeLocalTTS,
   resolveLocalImageConfig,
   generateLocalImage,
+  resolveLocalTTSConfig,
+  generateLocalTTS,
   writeBase64Image,
   COMFY_TOKENS,
   patchComfyWorkflow,

@@ -37,6 +37,7 @@ class SystemTest {
       { name: 'Local Text Provider', test: () => this.testLocalTextProvider() },
       { name: 'Local Image Backends', test: () => this.testLocalImageBackends() },
       { name: 'ComfyUI Backend', test: () => this.testComfyUIBackend() },
+      { name: 'Local Narration', test: () => this.testLocalNarration() },
       { name: 'Slideshow Renderer', test: () => this.testSlideshowRenderer() },
       { name: 'Evergreen Template Topics', test: () => this.testEvergreenTopics() },
       { name: 'Walkthrough Module', test: () => this.testWalkthroughModule() },
@@ -1743,6 +1744,114 @@ class SystemTest {
     }
 
     this.logger.info('ComfyUI backend test completed successfully');
+  }
+
+  async testLocalNarration() {
+    const fs = require('fs').promises;
+    const os = require('os');
+    const { resolveLocalTTSConfig, generateLocalTTS } = require('./utils/local-providers');
+    const { AIVideoGenerator } = require('./utils/ai-video-generator');
+
+    const envKeys = [
+      'LOCAL_TTS_BASE_URL', 'LOCAL_TTS_MODEL', 'LOCAL_TTS_VOICE',
+      'OPENAI_API_KEY', 'GEMINI_API_KEY', 'ELEVENLABS_API_KEY', 'ELEVENLABS_VOICE_ID'
+    ];
+    const savedEnv = {};
+    for (const key of envKeys) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lumen-local-tts-'));
+    const audio = Buffer.from('ID3fake-mp3-bytes');
+
+    try {
+      if (resolveLocalTTSConfig({}) !== null) {
+        throw new Error('resolveLocalTTSConfig must return null when nothing is configured');
+      }
+
+      const config = resolveLocalTTSConfig({
+        localMedia: { tts: { baseURL: 'http://127.0.0.1:8000/v1/' } }
+      });
+      if (config.baseURL !== 'http://127.0.0.1:8000/v1') throw new Error('The TTS base URL was not normalized');
+      if (!config.model || !config.voice) throw new Error('Model and voice must have defaults');
+
+      process.env.LOCAL_TTS_BASE_URL = 'http://127.0.0.1:9000/v1';
+      process.env.LOCAL_TTS_VOICE = 'nova';
+      const fromEnv = resolveLocalTTSConfig({});
+      if (fromEnv.voice !== 'nova') throw new Error('LOCAL_TTS_VOICE was not applied');
+      for (const key of ['LOCAL_TTS_BASE_URL', 'LOCAL_TTS_VOICE']) delete process.env[key];
+
+      // The adapter posts an OpenAI-shaped speech request and writes the bytes
+      const posted = [];
+      const http = {
+        post: async (url, payload, options) => {
+          posted.push({ url, payload, options });
+          return { data: audio };
+        }
+      };
+      const outputPath = path.join(tempDir, 'narration.mp3');
+      await generateLocalTTS(config, 'Hello there.', outputPath, http);
+      if (posted[0].url !== 'http://127.0.0.1:8000/v1/audio/speech') {
+        throw new Error(`Local TTS posted to the wrong path: ${posted[0].url}`);
+      }
+      if (posted[0].payload.input !== 'Hello there.') throw new Error('The narration text was not sent as input');
+      if (posted[0].payload.response_format !== 'mp3') throw new Error('mp3 must be requested');
+      if (posted[0].options.responseType !== 'arraybuffer') throw new Error('Audio must be fetched as arraybuffer');
+      if (!(await fs.readFile(outputPath)).equals(audio)) throw new Error('The audio bytes were not written');
+
+      // Empty audio is an error, not a zero-byte file the pipeline treats as valid
+      const emptyHttp = { post: async () => ({ data: Buffer.alloc(0) }) };
+      let rejected = false;
+      try {
+        await generateLocalTTS(config, 'x', path.join(tempDir, 'empty.mp3'), emptyHttp);
+      } catch (error) {
+        rejected = /empty audio/i.test(error.message);
+      }
+      if (!rejected) throw new Error('Empty audio must raise a descriptive error');
+
+      // Local narration is preferred over a configured cloud provider
+      const generator = new AIVideoGenerator(
+        {
+          elevenLabs: { apiKey: 'el-test', voiceId: 'v1' },
+          localMedia: { tts: { baseURL: 'http://127.0.0.1:8000/v1' } }
+        },
+        { http }
+      );
+      if (!generator.localTTS) throw new Error('AIVideoGenerator did not pick up the local narration server');
+      let reachedElevenLabs = false;
+      generator.generateElevenLabsTTS = async () => { reachedElevenLabs = true; };
+      const wired = path.join(tempDir, 'wired.mp3');
+      await generator.generateTTSAudio('Hello there.', wired);
+      if (reachedElevenLabs) throw new Error('A configured local narration server must take priority');
+      if (!(await fs.readFile(wired)).equals(audio)) throw new Error('generateTTSAudio did not use the local server');
+
+      // ...but a failure falls through to the rest of the chain
+      const failing = { post: async () => { throw new Error('tts down'); } };
+      const withFallback = new AIVideoGenerator(
+        {
+          elevenLabs: { apiKey: 'el-test', voiceId: 'v1' },
+          localMedia: { tts: { baseURL: 'http://127.0.0.1:8000/v1' } }
+        },
+        { http: failing }
+      );
+      let fellBack = false;
+      withFallback.generateElevenLabsTTS = async (_text, out) => {
+        fellBack = true;
+        await fs.writeFile(out, audio);
+        return out;
+      };
+      await withFallback.generateTTSAudio('x', path.join(tempDir, 'fallback.mp3'));
+      if (!fellBack) throw new Error('A failing local narration server must fall through to the next provider');
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+      for (const key of envKeys) {
+        if (savedEnv[key] === undefined) delete process.env[key];
+        else process.env[key] = savedEnv[key];
+      }
+    }
+
+    this.logger.info('Local narration test completed successfully');
   }
 
   async testLogger() {

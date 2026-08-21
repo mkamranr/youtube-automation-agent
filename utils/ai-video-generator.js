@@ -6,7 +6,12 @@ const { pathToFileURL } = require('url');
 const axios = require('axios');
 const { Logger } = require('./logger');
 const { runFFmpeg, checkFFmpeg, ffmpegInstallHint } = require('./ffmpeg');
-const { resolveLocalImageConfig, generateLocalImage } = require('./local-providers');
+const {
+  resolveLocalImageConfig,
+  generateLocalImage,
+  resolveLocalTTSConfig,
+  generateLocalTTS
+} = require('./local-providers');
 
 class AIVideoGenerator {
   constructor(credentials, options = {}) {
@@ -52,6 +57,13 @@ class AIVideoGenerator {
       this.logger.info(`Local image backend initialized (${this.localImage.backend} at ${this.localImage.baseURL})`);
     }
 
+    // Locally hosted OpenAI-compatible speech server. Explicitly configured,
+    // so — like local images — it takes priority over cloud narration.
+    this.localTTS = resolveLocalTTSConfig(credentials);
+    if (this.localTTS) {
+      this.logger.info(`Local narration server initialized (${this.localTTS.baseURL})`);
+    }
+
     // ElevenLabs configuration
     this.elevenLabsApiKey = credentials.elevenLabs?.apiKey || process.env.ELEVENLABS_API_KEY;
     this.elevenLabsVoiceId = credentials.elevenLabs?.voiceId || process.env.ELEVENLABS_VOICE_ID;
@@ -65,6 +77,15 @@ class AIVideoGenerator {
     this.logger.info('Generating TTS audio...');
     
     try {
+      // An explicitly configured local server is free and deliberate, so it wins
+      if (this.localTTS) {
+        try {
+          return await generateLocalTTS(this.localTTS, text, outputPath, this.http);
+        } catch (error) {
+          this.logger.warn(`Local narration failed (${error.message}); trying the remaining providers`);
+        }
+      }
+
       // Try ElevenLabs first (higher quality)
       if (this.elevenLabsApiKey && this.elevenLabsVoiceId) {
         return await this.generateElevenLabsTTS(text, outputPath);
