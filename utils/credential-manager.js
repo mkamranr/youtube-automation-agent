@@ -355,59 +355,77 @@ class CredentialManager {
     console.log(chalk.cyan(`\n${runtime.label}`));
     console.log(chalk.gray(runtime.docs));
 
-    const { baseURL } = await inquirer.prompt([
-      {
-        type: 'input',
-        name: 'baseURL',
-        message: 'Base URL of your local server:',
-        default: runtime.defaultBaseURL || undefined,
-        validate: input => isValidBaseURL(input) || 'Enter a valid http:// or https:// URL'
-      }
-    ]);
-
-    const { apiKey } = await inquirer.prompt([
-      {
-        type: 'password',
-        name: 'apiKey',
-        mask: '*',
-        message: 'Bearer token (press Enter if your server does not need one):'
-      }
-    ]);
-
-    console.log(chalk.gray('Asking the server which models it has...'));
-    const probe = await probeLocalText(baseURL, apiKey.trim());
-
-    let model;
-    if (probe.ok && probe.models.length) {
-      ({ model } = await inquirer.prompt([
-        { type: 'list', name: 'model', message: 'Select a model:', choices: probe.models }
-      ]));
-    } else {
-      if (!probe.ok) console.log(chalk.yellow(`⚠️  ${probe.error}`));
-      ({ model } = await inquirer.prompt([
+    while (true) {
+      const { baseURL } = await inquirer.prompt([
         {
           type: 'input',
-          name: 'model',
-          message: 'Model name to request:',
-          validate: input => input.length > 0 || 'A model name is required'
+          name: 'baseURL',
+          message: 'Base URL of your local server:',
+          default: runtime.defaultBaseURL || undefined,
+          validate: input => isValidBaseURL(input) || 'Enter a valid http:// or https:// URL'
         }
-      ]));
+      ]);
+
+      const { apiKey } = await inquirer.prompt([
+        {
+          type: 'password',
+          name: 'apiKey',
+          mask: '*',
+          message: 'Bearer token (press Enter if your server does not need one):'
+        }
+      ]);
+
+      console.log(chalk.gray('Asking the server which models it has...'));
+      const probe = await probeLocalText(baseURL, apiKey.trim());
+
+      // Saving a text server that never answered makes hasAITextProvider() report
+      // success, so getMissingCredentials() says everything is fine and the first
+      // script generation is where the user finds out. Refuse, like the walkthrough.
+      if (!probe.ok) {
+        console.log(chalk.red(`❌ ${probe.error}`));
+        const { retry } = await inquirer.prompt([
+          { type: 'confirm', name: 'retry', message: 'Try a different address?', default: true }
+        ]);
+        if (retry) continue;
+        console.log(chalk.yellow('Skipped — configure later with: npm run credentials:setup'));
+        return;
+      }
+
+      let model;
+      if (probe.models.length) {
+        ({ model } = await inquirer.prompt([
+          { type: 'list', name: 'model', message: 'Select a model:', choices: probe.models }
+        ]));
+      } else {
+        console.log(chalk.yellow('⚠️  The server answered but lists no models.'));
+        ({ model } = await inquirer.prompt([
+          {
+            type: 'input',
+            name: 'model',
+            message: 'Model name to request:',
+            validate: input => input.trim().length > 0 || 'A model name is required'
+          }
+        ]));
+      }
+
+      this.credentials.aiProvider = {
+        provider: runtimeId,
+        baseURL: normalizeBaseURL(baseURL),
+        apiKey: apiKey.trim(),
+        model: model.trim()
+      };
+
+      await this.saveCredentials();
+      console.log(chalk.green('✅ Local model server configured successfully!'));
+      return;
     }
-
-    this.credentials.aiProvider = {
-      provider: runtimeId,
-      baseURL: normalizeBaseURL(baseURL),
-      apiKey: apiKey.trim(),
-      model
-    };
-
-    await this.saveCredentials();
-    console.log(chalk.green('✅ Local model server configured successfully!'));
   }
 
   // Locally hosted image and narration backends. Optional, and independent of
   // whichever provider generates text.
   async setupLocalMediaCredentials() {
+    const existing = this.credentials.localMedia || {};
+
     const { configure } = await inquirer.prompt([
       {
         type: 'confirm',
@@ -416,7 +434,27 @@ class CredentialManager {
         default: false
       }
     ]);
-    if (!configure) return;
+
+    if (!configure) {
+      // Local media wins over cloud keys, so "no" must be able to undo a previous
+      // "yes" — otherwise the only exit is editing credentials.json by hand.
+      if (existing.image || existing.tts) {
+        const { remove } = await inquirer.prompt([
+          {
+            type: 'confirm',
+            name: 'remove',
+            message: 'A local image/voice server is saved. Remove it and use cloud providers instead?',
+            default: false
+          }
+        ]);
+        if (remove) {
+          delete this.credentials.localMedia;
+          await this.saveCredentials();
+          console.log(chalk.green('✅ Local media configuration removed.'));
+        }
+      }
+      return;
+    }
 
     const { backendId } = await inquirer.prompt([
       {
@@ -463,10 +501,29 @@ class CredentialManager {
         ]));
       }
 
+      // Merge, never replace: width/height/steps/cfgScale/negativePrompt/sampler
+      // and workflowPath are hand-tuned in credentials.json and this wizard never
+      // asks for them, so switching checkpoints must not discard them.
+      const savedImage = (this.credentials.localMedia && this.credentials.localMedia.image) || {};
       this.credentials.localMedia = this.credentials.localMedia || {};
-      this.credentials.localMedia.image = { backend: backendId, baseURL: normalizeBaseURL(baseURL), model };
+      this.credentials.localMedia.image = {
+        ...savedImage,
+        backend: backendId,
+        baseURL: normalizeBaseURL(baseURL),
+        // Only override what was actually collected
+        ...(model ? { model: model.trim() } : {})
+      };
       await this.saveCredentials();
       console.log(chalk.green('✅ Local image backend configured!'));
+    } else if (existing.image) {
+      const { removeImage } = await inquirer.prompt([
+        { type: 'confirm', name: 'removeImage', message: 'Remove the saved local image backend?', default: false }
+      ]);
+      if (removeImage) {
+        delete this.credentials.localMedia.image;
+        await this.saveCredentials();
+        console.log(chalk.green('✅ Local image backend removed.'));
+      }
     }
 
     const { configureTTS } = await inquirer.prompt([
@@ -477,7 +534,20 @@ class CredentialManager {
         default: false
       }
     ]);
-    if (!configureTTS) return;
+
+    if (!configureTTS) {
+      if (existing.tts) {
+        const { removeTTS } = await inquirer.prompt([
+          { type: 'confirm', name: 'removeTTS', message: 'Remove the saved local voice server?', default: false }
+        ]);
+        if (removeTTS) {
+          delete this.credentials.localMedia.tts;
+          await this.saveCredentials();
+          console.log(chalk.green('✅ Local voice server removed.'));
+        }
+      }
+      return;
+    }
 
     const answers = await inquirer.prompt([
       {
@@ -494,8 +564,10 @@ class CredentialManager {
     const ttsProbe = await probeLocalTTS(answers.baseURL);
     if (!ttsProbe.ok) console.log(chalk.yellow(`⚠️  ${ttsProbe.error}`));
 
+    const savedTTS = (this.credentials.localMedia && this.credentials.localMedia.tts) || {};
     this.credentials.localMedia = this.credentials.localMedia || {};
     this.credentials.localMedia.tts = {
+      ...savedTTS,
       baseURL: normalizeBaseURL(answers.baseURL),
       model: answers.model,
       voice: answers.voice

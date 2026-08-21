@@ -22,6 +22,8 @@ const {
   probeLocalText,
   probeLocalImage,
   probeLocalTTS,
+  resolveLocalImageConfig,
+  resolveLocalTTSConfig,
   workflowUsesTokens
 } = require('./utils/local-providers');
 
@@ -448,13 +450,33 @@ class SetupWalkthrough {
   // Offered to everyone: local images/narration combine freely with a cloud
   // text provider, and vice versa.
   async stepLocalMedia() {
+    const existing = this.cm.credentials.localMedia || {};
+
     const { wanted } = await inquirer.prompt([{
       type: 'confirm',
       name: 'wanted',
       message: 'Do you also run a local image or voice server (Stable Diffusion, ComfyUI, Piper)?',
       default: false
     }]);
-    if (!wanted) return;
+
+    if (!wanted) {
+      // "No" has to be able to undo an earlier "yes": local media always wins
+      // over cloud keys, so otherwise the only way back is editing credentials.json.
+      if (existing.image || existing.tts) {
+        const { remove } = await inquirer.prompt([{
+          type: 'confirm',
+          name: 'remove',
+          message: 'A local image/voice server is saved. Remove it and use cloud providers instead?',
+          default: false
+        }]);
+        if (remove) {
+          delete this.cm.credentials.localMedia;
+          await this.cm.saveCredentials();
+          console.log(chalk.green('  ✓ Local media configuration removed.'));
+        }
+      }
+      return;
+    }
 
     const { backendId } = await inquirer.prompt([{
       type: 'list',
@@ -476,11 +498,24 @@ class SetupWalkthrough {
         default: backend.defaultBaseURL
       }]);
 
-      if (isValidBaseURL(baseURL)) {
+      if (!isValidBaseURL(baseURL)) {
+        console.log(chalk.red('  ✗ That is not a valid http:// or https:// URL.'));
+      } else {
         const probe = await probeLocalImage(backendId, baseURL);
+        let proceed = true;
         if (!probe.ok) {
           console.log(chalk.red(`  ✗ ${probe.error}`));
-        } else {
+          // A probe is discovery, not a requirement — a backend that does not
+          // expose a model list still renders through its generation endpoint.
+          ({ proceed } = await inquirer.prompt([{
+            type: 'confirm',
+            name: 'proceed',
+            message: 'Save this image server anyway?',
+            default: false
+          }]));
+        }
+
+        if (proceed) {
           let model = null;
           if (probe.models.length) {
             ({ model } = await inquirer.prompt([{
@@ -489,7 +524,10 @@ class SetupWalkthrough {
           } else if (backendId === 'comfyui') {
             // ComfyUI cannot run its graph without one
             ({ model } = await inquirer.prompt([{
-              type: 'input', name: 'model', message: 'Checkpoint filename:'
+              type: 'input',
+              name: 'model',
+              message: 'Checkpoint filename:',
+              validate: input => input.trim().length > 0 || 'A checkpoint filename is required'
             }]));
           }
 
@@ -519,18 +557,34 @@ class SetupWalkthrough {
             }
           }
 
+          // Merge, never replace: width/height/steps/cfgScale/negativePrompt/
+          // sampler are hand-tuned in credentials.json and this wizard never asks
+          // for them, so switching checkpoints must not revert them.
+          const savedImage = (this.cm.credentials.localMedia && this.cm.credentials.localMedia.image) || {};
           this.cm.credentials.localMedia = this.cm.credentials.localMedia || {};
           this.cm.credentials.localMedia.image = {
+            ...savedImage,
             backend: backendId,
             baseURL: normalizeBaseURL(baseURL),
-            model,
-            workflowPath
+            // Only override what was actually collected
+            ...(model ? { model: model.trim() } : {}),
+            ...(backendId === 'comfyui' ? { workflowPath } : {})
           };
           await this.cm.saveCredentials();
           console.log(chalk.green('  ✓ Local image backend saved.'));
         }
-      } else {
-        console.log(chalk.red('  ✗ That is not a valid http:// or https:// URL.'));
+      }
+    } else if (existing.image) {
+      const { removeImage } = await inquirer.prompt([{
+        type: 'confirm',
+        name: 'removeImage',
+        message: 'Remove the saved local image backend?',
+        default: false
+      }]);
+      if (removeImage) {
+        delete this.cm.credentials.localMedia.image;
+        await this.cm.saveCredentials();
+        console.log(chalk.green('  ✓ Local image backend removed.'));
       }
     }
 
@@ -540,7 +594,23 @@ class SetupWalkthrough {
       message: 'Do you have a local voice server with an OpenAI-compatible /audio/speech endpoint?',
       default: false
     }]);
-    if (!wantsTTS) return;
+
+    if (!wantsTTS) {
+      if (existing.tts) {
+        const { removeTTS } = await inquirer.prompt([{
+          type: 'confirm',
+          name: 'removeTTS',
+          message: 'Remove the saved local voice server?',
+          default: false
+        }]);
+        if (removeTTS) {
+          delete this.cm.credentials.localMedia.tts;
+          await this.cm.saveCredentials();
+          console.log(chalk.green('  ✓ Local voice server removed.'));
+        }
+      }
+      return;
+    }
 
     const { baseURL } = await inquirer.prompt([{
       type: 'input',
@@ -557,7 +627,15 @@ class SetupWalkthrough {
     const probe = await probeLocalTTS(baseURL);
     if (!probe.ok) {
       console.log(chalk.red(`  ✗ ${probe.error}`));
-      return;
+      // Narration only needs POST /audio/speech; GET /models is a discovery
+      // convenience that several voice servers never implement.
+      const { proceed } = await inquirer.prompt([{
+        type: 'confirm',
+        name: 'proceed',
+        message: 'Save this voice server anyway?',
+        default: false
+      }]);
+      if (!proceed) return;
     }
 
     const { model, voice } = await inquirer.prompt([
@@ -565,8 +643,14 @@ class SetupWalkthrough {
       { type: 'input', name: 'voice', message: 'Voice name:', default: 'alloy' }
     ]);
 
+    const savedTTS = (this.cm.credentials.localMedia && this.cm.credentials.localMedia.tts) || {};
     this.cm.credentials.localMedia = this.cm.credentials.localMedia || {};
-    this.cm.credentials.localMedia.tts = { baseURL: normalizeBaseURL(baseURL), model, voice };
+    this.cm.credentials.localMedia.tts = {
+      ...savedTTS,
+      baseURL: normalizeBaseURL(baseURL),
+      model,
+      voice
+    };
     await this.cm.saveCredentials();
     console.log(chalk.green('  ✓ Local voice server saved.'));
   }
@@ -744,6 +828,24 @@ class SetupWalkthrough {
     console.log(chalk.gray('  set DEFAULT_PRIVACY_STATUS=public in .env when you\'re confident.'));
   }
 
+  // Locally hosted image and voice servers count towards the summary just as
+  // cloud keys do. resolveLocal*Config reads credentials.localMedia and the
+  // LOCAL_IMAGE_* / LOCAL_TTS_* env vars, so both configuration routes are seen.
+  mediaCapabilities(creds = {}) {
+    const hasGemini = Boolean(creds.gemini?.apiKey || process.env.GEMINI_API_KEY);
+    const hasOpenAI = Boolean(creds.openai?.apiKey || process.env.OPENAI_API_KEY);
+
+    return {
+      hasImages: Boolean(hasOpenAI || hasGemini || resolveLocalImageConfig(creds)),
+      hasTTS: Boolean(
+        hasOpenAI || hasGemini ||
+        creds.elevenLabs?.apiKey || process.env.ELEVENLABS_API_KEY ||
+        creds.azureSpeech?.subscriptionKey || process.env.AZURE_SPEECH_KEY ||
+        resolveLocalTTSConfig(creds)
+      )
+    };
+  }
+
   // ── Step 5: summary ────────────────────────────────────────────────────
   async stepFinish() {
     this.header(5, 'All set — here\'s what your pipeline can do');
@@ -753,14 +855,14 @@ class SetupWalkthrough {
     const creds = this.cm.credentials;
 
     const hasText = this.cm.hasAITextProvider();
-    const hasGemini = Boolean(creds.gemini?.apiKey || process.env.GEMINI_API_KEY);
-    const hasMedia = Boolean(creds.openai?.apiKey || process.env.OPENAI_API_KEY || hasGemini);
+    const { hasImages, hasTTS } = this.mediaCapabilities(creds);
+    const hasMedia = hasImages && hasTTS;
     const hasFFmpeg = await checkFFmpeg();
     const hasUpload = Boolean(creds.youtube && this.cm.tokens.youtube);
 
     const rows = [
       { ok: hasText, name: 'Write scripts & pick topics', fix: 'step 2 (AI provider)' },
-      { ok: hasMedia, name: 'Generate images & voice narration', fix: 'step 2 — use a Gemini or OpenAI key' },
+      { ok: hasMedia, name: 'Generate images & voice narration', fix: 'step 2 — a Gemini or OpenAI key, or a local image/voice server' },
       { ok: hasFFmpeg, name: 'Assemble real .mp4 videos', fix: ffmpegInstallHint() },
       { ok: hasUpload, name: 'Upload to YouTube', fix: 'step 3 (YouTube connection)' }
     ];
