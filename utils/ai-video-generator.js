@@ -704,7 +704,7 @@ class AIVideoGenerator {
     const hasRealAudio = await this.isUsableAudioFile(audioPath);
 
     if (!hasRealAudio) {
-      this.logger.warn('No narration audio available — producing silent video. Configure OpenAI, ElevenLabs, or Azure Speech for narration.');
+      this.logger.warn('No narration audio available — producing silent video. Configure OpenAI, Gemini, ElevenLabs, or a local voice server for narration.');
       if (videoPath !== outputPath) {
         await fs.copyFile(videoPath, outputPath);
       }

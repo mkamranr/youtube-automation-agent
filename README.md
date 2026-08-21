@@ -38,7 +38,7 @@ See the complete release history in [CHANGELOG.md](CHANGELOG.md).
 ## Quick start
 
 ```bash
-git clone https://github.com/darkzOGx/youtube-automation-agent.git
+git clone https://github.com/mkamranr/youtube-automation-agent.git
 cd youtube-automation-agent
 npm install
 npm run walkthrough
